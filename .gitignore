@@ -1,0 +1,35 @@
+# Local generated data and training runs (not committed)
+data/
+runs/
+
+# .NET / C# (catalog)
+catalog/**/bin/
+catalog/**/obj/
+catalog/**/publish/
+catalog/**/TestResults/
+FodyWeavers.xsd
+*.user
+*.suo
+
+# Rust (prepare)
+prepare/target/
+
+# Python / uv (trainer)
+.venv/
+.uv-cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+trainer/build/
+trainer/dist/
+.env
+.env.local
+.idea/
+.vscode/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
