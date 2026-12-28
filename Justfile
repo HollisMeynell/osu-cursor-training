@@ -60,6 +60,11 @@ export run_dir dataset="data/dataset" *args:
         --dataset "{{dataset}}" \
         {{args}}
 
+# Export the best checkpoint and generate a movement-only NoFail replay.
+preview run_name beatmap_id:
+    uv run --project trainer --locked python trainer/export.py --run-dir "runs/{{run_name}}" --out-dir "runs/{{run_name}}/previews/model" --num-val-seqs 0
+    cargo run --release --manifest-path prepare/Cargo.toml -- preview "runs/{{run_name}}" "{{beatmap_id}}"
+
 # Run full training -> evaluation -> export workflow into runs/<run_name>
 train-all run_name="latest" dataset="data/dataset" *args:
     uv run --project trainer --locked python trainer/train.py --dataset "{{dataset}}" --run-dir "runs/{{run_name}}" {{args}}

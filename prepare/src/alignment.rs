@@ -157,9 +157,70 @@ pub fn align_score(mut decoded: DecodedScorePair) -> Result<AlignedScore, ScoreF
     let mods = resolve_and_validate_mods(&decoded.record.mods, &decoded.replay)
         .map_err(|(reason, detail)| make_err(reason, detail))?;
 
+    let Geometry { effective_cs, effective_ar, circle_radius, preempt_real_ms, objects, breaks } =
+        align_beatmap(&mut decoded.beatmap, &mods, make_err)?;
+    let inv_rate = 1.0 / mods.clock_rate;
+    let pauses_real_ms: Vec<f64> = decoded
+        .pauses_map_ms
+        .iter()
+        .map(|&t| (t as f64) * inv_rate)
+        .collect();
+
+    // Replay coordinates in osu! .osr (both stable and lazer) are recorded in post-mod playfield space
+    // (already flipped for HR), while timestamps are in beatmap ms -> divide by clock_rate once.
+    let frames: Vec<CursorFrameReal> = decoded
+        .frames
+        .iter()
+        .map(|f| CursorFrameReal {
+            time_real_ms: (f.time_map_ms as f64) * inv_rate,
+            pos: Vec2::new(f64::from(f.x), f64::from(f.y)),
+        })
+        .collect();
+
+    let provenance = TransformProvenance {
+        beatmap_y_flipped: mods.hard_rock,
+        replay_y_already_flipped: mods.hard_rock,
+        beatmap_time_scaled_to_real_ms: true,
+        replay_time_scaled_to_real_ms: true,
+    };
+
+    let map_key = decoded.record.map_key(&decoded.beatmap_md5_actual);
+
+    Ok(AlignedScore {
+        score_id,
+        map_key,
+        manifest_replay_format: manifest_fmt,
+        detected_replay_format: decoded.detected_replay_format.as_str(),
+        mods,
+        provenance,
+        effective_cs,
+        effective_ar,
+        circle_radius,
+        preempt_real_ms,
+        objects,
+        breaks,
+        pauses_real_ms,
+        frames,
+    })
+}
+
+pub struct Geometry {
+    pub effective_cs: f32,
+    pub effective_ar: f32,
+    pub circle_radius: f64,
+    pub preempt_real_ms: f64,
+    pub objects: Vec<AlignedObject>,
+    pub breaks: Vec<BreakSpanReal>,
+}
+
+pub fn align_beatmap<E>(
+    beatmap: &mut rosu_map::Beatmap,
+    mods: &ModConfig,
+    make_err: impl Fn(String, String) -> E,
+) -> Result<Geometry, E> {
     // Compute effective difficulty matching osu!lazer & osu-beatmap-preview.
-    let mut effective_cs = decoded.beatmap.circle_size;
-    let mut effective_ar = decoded.beatmap.approach_rate;
+    let mut effective_cs = beatmap.circle_size;
+    let mut effective_ar = beatmap.approach_rate;
     if mods.hard_rock {
         effective_cs = (effective_cs * 1.3).min(10.0);
         effective_ar = (effective_ar * 1.4).min(10.0);
@@ -188,9 +249,9 @@ pub fn align_score(mut decoded: DecodedScorePair) -> Result<AlignedScore, ScoreF
 
     // Extract hit objects, applying HR vertical flip ONCE to beatmap objects before stacking.
     let mut bufs = CurveBuffers::default();
-    let mut pre_stack = Vec::with_capacity(decoded.beatmap.hit_objects.len());
+    let mut pre_stack = Vec::with_capacity(beatmap.hit_objects.len());
 
-    for (object_index, obj) in decoded.beatmap.hit_objects.iter_mut().enumerate() {
+    for (object_index, obj) in beatmap.hit_objects.iter_mut().enumerate() {
         let start_time_map = obj.start_time;
         if !start_time_map.is_finite() || start_time_map.abs() > 86_400_000.0 {
             return Err(make_err(
@@ -308,15 +369,15 @@ pub fn align_score(mut decoded: DecodedScorePair) -> Result<AlignedScore, ScoreF
     }
 
     // Apply osu!standard stacking in beatmap-ms space, then shift coordinates by stack offset.
-    let stack_leniency = if decoded.beatmap.stack_leniency.is_finite() {
-        decoded.beatmap.stack_leniency
+    let stack_leniency = if beatmap.stack_leniency.is_finite() {
+        beatmap.stack_leniency
     } else {
         0.7
     };
     let stack_threshold = (preempt_map_ms as i64) as f32 * stack_leniency;
     apply_stacking(
         &mut pre_stack,
-        decoded.beatmap.format_version,
+        beatmap.format_version,
         stack_threshold,
     );
 
@@ -344,8 +405,7 @@ pub fn align_score(mut decoded: DecodedScorePair) -> Result<AlignedScore, ScoreF
         })
         .collect();
 
-    let breaks: Vec<BreakSpanReal> = decoded
-        .beatmap
+    let breaks: Vec<BreakSpanReal> = beatmap
         .breaks
         .iter()
         .filter(|b| b.start_time.is_finite() && b.end_time.is_finite() && b.end_time > b.start_time)
@@ -355,48 +415,7 @@ pub fn align_score(mut decoded: DecodedScorePair) -> Result<AlignedScore, ScoreF
         })
         .collect();
 
-    let pauses_real_ms: Vec<f64> = decoded
-        .pauses_map_ms
-        .iter()
-        .map(|&t| (t as f64) * inv_rate)
-        .collect();
-
-    // Replay coordinates in osu! .osr (both stable and lazer) are recorded in post-mod playfield space
-    // (already flipped for HR), while timestamps are in beatmap ms -> divide by clock_rate once.
-    let frames: Vec<CursorFrameReal> = decoded
-        .frames
-        .iter()
-        .map(|f| CursorFrameReal {
-            time_real_ms: (f.time_map_ms as f64) * inv_rate,
-            pos: Vec2::new(f64::from(f.x), f64::from(f.y)),
-        })
-        .collect();
-
-    let provenance = TransformProvenance {
-        beatmap_y_flipped: mods.hard_rock,
-        replay_y_already_flipped: mods.hard_rock,
-        beatmap_time_scaled_to_real_ms: true,
-        replay_time_scaled_to_real_ms: true,
-    };
-
-    let map_key = decoded.record.map_key(&decoded.beatmap_md5_actual);
-
-    Ok(AlignedScore {
-        score_id,
-        map_key,
-        manifest_replay_format: manifest_fmt,
-        detected_replay_format: decoded.detected_replay_format.as_str(),
-        mods,
-        provenance,
-        effective_cs,
-        effective_ar,
-        circle_radius,
-        preempt_real_ms,
-        objects,
-        breaks,
-        pauses_real_ms,
-        frames,
-    })
+    Ok(Geometry { effective_cs, effective_ar, circle_radius, preempt_real_ms, objects, breaks })
 }
 
 /// Standard osu! preempt formula in beatmap milliseconds (before clock rate scaling).

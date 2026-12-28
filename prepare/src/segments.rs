@@ -234,7 +234,7 @@ struct Waypoint {
 
 /// Extract contiguous valid movement sequences and retention statistics from one aligned score.
 pub fn extract_segments(aligned: &AlignedScore, config: &FilterConfig) -> ExtractedScoreSegments {
-    let waypoints = build_waypoints(aligned, config);
+    let waypoints = build_waypoints(&aligned.objects, &aligned.breaks, config);
     let cursor = CursorTrack::new(&aligned.frames);
     let mut stats = SegmentStats::default();
     let mut sequences = Vec::new();
@@ -364,12 +364,37 @@ pub fn extract_segments(aligned: &AlignedScore, config: &FilterConfig) -> Extrac
     ExtractedScoreSegments { sequences, stats }
 }
 
-fn build_waypoints(aligned: &AlignedScore, config: &FilterConfig) -> Vec<Waypoint> {
-    let mut waypoints = Vec::with_capacity(aligned.objects.len() * 2);
+/// Indexed by destination object. None marks a reset or a non-modelled move.
+pub fn preview_features(map: &crate::alignment::Geometry) -> Vec<Option<[f32; INPUT_DIM]>> {
+    let config = FilterConfig::default();
+    let points = build_waypoints(&map.objects, &map.breaks, &config);
+    let mut features = vec![None; map.objects.len()];
+    for (k, pair) in points.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
+        if b.reset_before || a.object_index == b.object_index || check_move(a, b, &config).is_err() {
+            continue;
+        }
+        features[b.object_index] = build_input_features(
+            &build_context_window(&points, k),
+            map.circle_radius,
+            map.preempt_real_ms,
+            a.is_slider_tail,
+            b.is_slider_head,
+        );
+    }
+    features
+}
+
+fn build_waypoints(
+    objects: &[crate::alignment::AlignedObject],
+    breaks: &[crate::alignment::BreakSpanReal],
+    config: &FilterConfig,
+) -> Vec<Waypoint> {
+    let mut waypoints = Vec::with_capacity(objects.len() * 2);
     let mut last_end: Option<f64> = None;
     let mut pending_reset = true;
 
-    for obj in &aligned.objects {
+    for obj in objects {
         if obj.kind == AlignedObjectKind::Spinner {
             pending_reset = true;
             last_end = Some(last_end.map_or(obj.end_time_real_ms, |p| p.max(obj.end_time_real_ms)));
@@ -381,7 +406,7 @@ fn build_waypoints(aligned: &AlignedScore, config: &FilterConfig) -> Vec<Waypoin
             if obj.start_time_real_ms - prev_end >= config.max_dt_ms {
                 reset_before = true;
             }
-            if aligned.breaks.iter().any(|brk| {
+            if breaks.iter().any(|brk| {
                 brk.end_real_ms <= obj.start_time_real_ms && brk.end_real_ms > prev_end
                     || (brk.start_real_ms <= obj.start_time_real_ms && brk.end_real_ms >= prev_end)
             }) {
@@ -489,29 +514,7 @@ fn evaluate_candidate(
     let t_b = wp_b.time_real_ms;
     let dt_ab = t_b - t_a;
 
-    if start_is_slider {
-        if !config.include_slider_exits {
-            return Err("slider_exit_disabled");
-        }
-        if dt_ab < config.min_slider_exit_gap_ms {
-            return Err("slider_exit_too_tight");
-        }
-    }
-
-    if !dt_ab.is_finite() || dt_ab <= 0.0 {
-        return Err("non_positive_dt");
-    }
-    if dt_ab < config.min_dt_ms {
-        return Err("dt_too_short");
-    }
-    if dt_ab > config.max_dt_ms {
-        return Err("dt_too_long");
-    }
-
-    let map_dist = wp_b.pos.dist(wp_a.pos);
-    if !map_dist.is_finite() || map_dist < config.min_map_distance_px {
-        return Err("map_distance_too_small");
-    }
+    check_move(wp_a, wp_b, config)?;
 
     // Cut segments overlapping recorded lazer pauses.
     if aligned
@@ -882,4 +885,33 @@ fn turn_angle_bucket(prev_edge: ContextEdge, cur_edge: ContextEdge) -> &'static 
     } else {
         "05_160-180deg_straight"
     }
+}
+
+fn check_move(wp_a: Waypoint, wp_b: Waypoint, config: &FilterConfig) -> Result<(), &'static str> {
+    let dt_ab = wp_b.time_real_ms - wp_a.time_real_ms;
+    if wp_a.is_slider_tail {
+        if !config.include_slider_exits {
+            return Err("slider_exit_disabled");
+        }
+        if dt_ab < config.min_slider_exit_gap_ms {
+            return Err("slider_exit_too_tight");
+        }
+    }
+
+    if !dt_ab.is_finite() || dt_ab <= 0.0 {
+        return Err("non_positive_dt");
+    }
+    if dt_ab < config.min_dt_ms {
+        return Err("dt_too_short");
+    }
+    if dt_ab > config.max_dt_ms {
+        return Err("dt_too_long");
+    }
+
+    let map_dist = wp_b.pos.dist(wp_a.pos);
+    if !map_dist.is_finite() || map_dist < config.min_map_distance_px {
+        return Err("map_distance_too_small");
+    }
+
+    Ok(())
 }

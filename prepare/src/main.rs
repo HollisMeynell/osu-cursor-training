@@ -4,6 +4,8 @@ mod alignment;
 mod dataset;
 mod decode;
 mod features;
+mod inference;
+mod preview;
 mod segments;
 
 use std::collections::BTreeMap;
@@ -30,6 +32,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Generate a movement-only NoFail replay for one catalogued difficulty.
+    Preview { run_dir: PathBuf, beatmap_id: i32 },
     /// Inspect a manifest, verify beatmap/replay decoding (B1) and mod/time alignment (B2) without writing binaries.
     Inspect(InspectArgs),
     /// Run the full B1-B4 pipeline and write samples.bin, weights.bin, sequences.jsonl, rejected_scores.jsonl, and meta.json.
@@ -95,6 +99,7 @@ struct BuildArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
+        Command::Preview { run_dir, beatmap_id } => preview::run(&run_dir, beatmap_id),
         Command::Inspect(args) => run_inspect(args),
         Command::Build(args) => run_build(args),
     };

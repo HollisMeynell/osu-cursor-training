@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 import torch
@@ -357,6 +358,13 @@ class PreparedDataset:
         weights = np.array(self._weights_mm[start_row:end_row], dtype=np.float32, copy=True)
         return features, targets, weights
 
+    def read_features(self, start_row: int, end_row: int) -> np.ndarray:
+        return self._samples_mm[start_row:end_row, :INPUT_DIM]
+
+    def read_rows(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        samples = self._samples_mm[rows]
+        return samples[..., :INPUT_DIM], samples[..., INPUT_DIM:], self._weights_mm[rows]
+
 
 def split_by_map_key(
     sequences: Sequence[SequenceSpan],
@@ -472,6 +480,14 @@ class _BatchVarianceAccumulator:
             std_out[col] = np.float32(std if std >= std_floor else 1.0)
         return mean_out, std_out, self.count.copy()
 
+    def merge(self, other: _BatchVarianceAccumulator) -> None:
+        total = self.count + other.count
+        delta = other.mean - self.mean
+        fraction = other.count / np.maximum(total, 1)
+        self.mean += delta * fraction
+        self.m2 += other.m2 + delta**2 * self.count * fraction
+        self.count = total
+
 
 @dataclass(frozen=True)
 class FeatureStandardizer:
@@ -496,7 +512,9 @@ class FeatureStandardizer:
         dataset: PreparedDataset,
         train_sequences: Sequence[SequenceSpan],
         std_floor: float = 1e-6,
-        chunk_rows: int = 65536,
+        chunk_rows: int = 16384,
+        workers: int = 1,
+        progress: Callable[[int, int], None] | None = None,
     ) -> FeatureStandardizer:
         if not train_sequences:
             raise DatasetValidationError("Cannot fit FeatureStandardizer on empty train_sequences.")
@@ -507,23 +525,34 @@ class FeatureStandardizer:
         )
         acc = _BatchVarianceAccumulator(INPUT_DIM)
 
-        # Accumulate in contiguous slices of training sequences without loading the whole memmap at once.
+        if chunk_rows <= 0 or workers <= 0:
+            raise ValueError("chunk_rows and workers must be positive.")
+        # Each block can contain both splits. Only training rows contribute to the fit.
+        train_rows = np.zeros(dataset.sample_count, dtype=bool)
         for seq in train_sequences:
-            offset = 0
-            while offset < seq.length:
-                take = min(chunk_rows, seq.length - offset)
-                feats, _, _ = dataset.read_slice(seq.start_row + offset, take)
-                offset += take
+            train_rows[seq.start_row:seq.end_row] = True
 
-                mask = np.zeros((take, INPUT_DIM), dtype=bool)
-                for seg_idx in range(NUM_CONTEXT_SEGMENTS):
-                    base = seg_idx * SEGMENT_STRIDE
-                    seg_valid = feats[:, base + 4] > 0.5
-                    mask[:, base : base + 4] = seg_valid[:, None]
-                for col in GLOBAL_CONTINUOUS_INDICES:
-                    mask[:, col] = True
+        def fit_block(start: int) -> _BatchVarianceAccumulator:
+            end = min(start + chunk_rows, dataset.sample_count)
+            selected = train_rows[start:end]
+            block = _BatchVarianceAccumulator(INPUT_DIM)
+            if selected.any():
+                features = dataset.read_features(start, end)
+                if not selected.all():
+                    features = features[selected]
+                mask = np.broadcast_to(continuous_mask, features.shape).copy()
+                for valid_col in CONTEXT_VALID_INDICES:
+                    mask[:, valid_col - 4:valid_col] = features[:, valid_col, None] > 0.5
+                block.update(features, mask)
+            return block
 
-                acc.update(feats, mask)
+        starts = range(0, dataset.sample_count, chunk_rows)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            blocks = pool.map(fit_block, starts, buffersize=workers)
+            for completed, block in enumerate(blocks, 1):
+                acc.merge(block)
+                if progress is not None:
+                    progress(completed, len(starts))
 
         mean, std, valid_counts = acc.finalize(std_floor=std_floor)
         mean[~continuous_mask] = 0.0
@@ -666,6 +695,25 @@ class SequenceChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tenso
             torch.from_numpy(std_features),
             torch.from_numpy(targets),
             torch.from_numpy(weights),
+        )
+
+    def collate_chunks(self, chunks: Sequence[tuple[int, int]]) -> PaddedSequenceBatch:
+        starts, lengths = np.asarray(chunks, dtype=np.int64).T
+        offsets = np.arange(lengths.max())
+        valid = offsets < lengths[:, None]
+        # Point padding at the chunk's first row so even the last chunk stays in bounds.
+        rows = starts[:, None] + np.where(valid, offsets, 0)
+        raw, targets, weights = self.dataset.read_rows(rows)
+        features = self.standardizer.transform(raw)
+        features[~valid] = 0
+        targets[~valid] = 0
+        weights[~valid] = 0
+        return PaddedSequenceBatch(
+            features=torch.from_numpy(np.ascontiguousarray(features)),
+            targets=torch.from_numpy(np.ascontiguousarray(targets)),
+            weights=torch.from_numpy(weights),
+            mask=torch.from_numpy(valid.astype(np.float32)),
+            lengths=torch.from_numpy(lengths.copy()),
         )
 
 

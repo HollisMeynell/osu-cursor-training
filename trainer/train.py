@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import platform
 import random
 import time
@@ -22,7 +23,6 @@ from dataset import (
     PaddedSequenceBatch,
     PreparedDataset,
     SequenceChunkDataset,
-    collate_sequence_batch,
     split_by_map_key,
 )
 from model import (
@@ -37,6 +37,15 @@ from model import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATASET_DIR = REPO_ROOT / "data" / "dataset"
 DEFAULT_RUNS_ROOT = REPO_ROOT / "runs"
+
+
+def cpu_threads(value: str) -> int:
+    if value.lower() == "all":
+        return os.process_cpu_count() or 1
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("expected a positive thread count or 'all'")
+    return count
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,9 +93,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--num-threads",
-        type=int,
+        type=cpu_threads,
         default=None,
-        help="Optional torch.set_num_threads() override for CPU execution.",
+        help="Threads for feature statistics and PyTorch (positive integer or 'all'). "
+             "Default: all available CPUs for statistics, PyTorch default for training.",
     )
     return parser.parse_args()
 
@@ -128,9 +138,10 @@ def run_epoch(
     comp_counts = torch.zeros(model.spec.num_components, dtype=torch.int64)
 
     t0 = time.perf_counter()
+    last_report = t0
     grad_ctx = torch.enable_grad() if is_train else torch.no_grad()
     with grad_ctx:
-        for batch in loader:
+        for batch_index, batch in enumerate(loader, 1):
             features = batch.features.to(device)
             targets = batch.targets.to(device)
             weights = batch.weights.to(device)
@@ -172,6 +183,12 @@ def run_epoch(
             total_smooth_sum += float(breakdown.smoothness_loss.item()) * eff_w
             total_mse_sum += float(breakdown.top1_mse.item()) * steps
             comp_counts += breakdown.component_counts.cpu()
+            now = time.perf_counter()
+            if now - last_report >= 30:
+                phase = "train" if is_train else "val"
+                print(f"[{phase}] Batch {batch_index}/{len(loader)} | "
+                      f"{total_steps / (now - t0):.0f} seg/s", flush=True)
+                last_report = now
 
     elapsed_sec = max(time.perf_counter() - t0, 1e-9)
     weighted_nll = total_weighted_nll_sum / max(total_eff_weight, 1e-8)
@@ -232,8 +249,6 @@ def main() -> None:
         raise ValueError(f"--lr must be positive, got {args.lr}.")
 
     if args.num_threads is not None:
-        if args.num_threads <= 0:
-            raise ValueError(f"--num-threads must be positive, got {args.num_threads}.")
         torch.set_num_threads(args.num_threads)
 
     set_deterministic_seed(args.seed)
@@ -258,7 +273,22 @@ def main() -> None:
         f"val={len(split.val_map_keys)} maps / {len(split.val_sequences)} seqs / {split.val_rows} segs"
     )
 
-    standardizer = FeatureStandardizer.fit(dataset, split.train_sequences)
+    fit_workers = args.num_threads or os.process_cpu_count() or 1
+    print(f"[train] Fitting feature statistics | workers={fit_workers} | "
+          f"PyTorch threads={torch.get_num_threads()}", flush=True)
+    fit_start = last_report = time.perf_counter()
+
+    def report_fit(completed: int, total: int) -> None:
+        nonlocal last_report
+        now = time.perf_counter()
+        if now - last_report >= 5 or completed == total:
+            print(f"[train] Feature statistics: {completed}/{total} blocks "
+                  f"({completed / total:.0%}) | {now - fit_start:.1f}s", flush=True)
+            last_report = now
+
+    standardizer = FeatureStandardizer.fit(
+        dataset, split.train_sequences, workers=fit_workers, progress=report_fit
+    )
     standardizer.save_json(run_dir / "feature_stats.json")
 
     train_ds = SequenceChunkDataset(dataset, split.train_sequences, standardizer, seq_len=args.seq_len)
@@ -268,20 +298,20 @@ def main() -> None:
     shuffle_gen.manual_seed(args.seed)
 
     train_loader: DataLoader[PaddedSequenceBatch] = DataLoader(
-        train_ds,
+        train_ds.chunks,
         batch_size=args.batch_size,
         shuffle=True,
         drop_last=False,
-        collate_fn=collate_sequence_batch,
+        collate_fn=train_ds.collate_chunks,
         generator=shuffle_gen,
         num_workers=0,
     )
     val_loader: DataLoader[PaddedSequenceBatch] = DataLoader(
-        val_ds,
+        val_ds.chunks,
         batch_size=args.batch_size,
         shuffle=False,
         drop_last=False,
-        collate_fn=collate_sequence_batch,
+        collate_fn=val_ds.collate_chunks,
         num_workers=0,
     )
 
@@ -304,6 +334,7 @@ def main() -> None:
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "device": "cpu",
         "torch_num_threads": torch.get_num_threads(),
+        "feature_stats_workers": fit_workers,
         "python_version": platform.python_version(),
         "torch_version": torch.__version__,
         "numpy_version": np.__version__,

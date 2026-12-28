@@ -164,10 +164,25 @@ just export runs/exp1 data/dataset
 - `--val-ratio <float>`：按谱面分组的验证集目标占比（默认 `0.15`）
 - `--smoothness-weight <float>`：可选二阶加速度平滑约束权重（默认 `0.0`）
 - `--patience <N>`：验证集 NLL 早停容忍轮数（默认 `0`，不早停）
-- `--num-threads <N>`：指定 PyTorch CPU 线程数
+- `--num-threads <N|all>`：控制特征统计和 PyTorch 算子的线程数。默认用全部可用逻辑处理器分块计算特征统计，模型训练沿用 PyTorch 的默认线程数。要让模型也使用全部逻辑处理器，可运行 `just train-all exp1 data/dataset --num-threads all`。比较相同批大小下的 `seg/s` 可以判断增加线程是否加速。
 - `--seed <int>`：固定随机种子（默认 `42`）
 
 ---
+
+### 预览指定谱面的光标移动
+
+```powershell
+just preview exp1 2618287
+```
+
+参数依次是 `runs/` 下的训练目录名和单个难度的 Beatmap ID。谱面须已收录在
+`data/catalog/manifest.jsonl` 中，且对应的本地 lazer 谱面文件仍可读取。
+命令每次从 `runs/exp1/best.pt` 导出预览专用权重到 `runs/exp1/previews/model/`，
+再由 Rust 运行 GRU 和 MDN 推理，生成或覆盖 `runs/exp1/previews/2618287.osr`。
+
+用 osu!lazer 打开该文件即可观看。回放使用原速、NoFail、无按键，出现 Miss 属于预期。
+物件间移动使用固定种子 42 采样分量均值。滑条按曲线跟随，转盘使用圆周运动，
+休息后的首跳和不满足训练条件的移动使用平滑插值。预览不读取原始玩家回放。
 
 ## 4. 拿到结果：产物说明
 
