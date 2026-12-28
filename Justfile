@@ -1,4 +1,4 @@
-set windows-shell := ["cmd.exe", "/D", "/C"]
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
 
 # Cross-compile C# LazerCatalog into a single-file Windows x64 executable (requires .NET 8+ Runtime on Windows)
 build-cs-win:
