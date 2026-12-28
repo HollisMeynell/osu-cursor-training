@@ -1,3 +1,5 @@
+set windows-shell := ["cmd.exe", "/D", "/C"]
+
 # Cross-compile C# LazerCatalog into a single-file Windows x64 executable (requires .NET 8+ Runtime on Windows)
 build-cs-win:
     dotnet publish catalog/LazerCatalog.csproj \
