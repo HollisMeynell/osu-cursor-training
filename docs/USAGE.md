@@ -23,6 +23,28 @@
 just --list
 ```
 
+### 命令速查
+
+以下命令均在仓库根目录执行。方括号表示可省略的位置参数，执行时不用输入括号。最后一列列出可以追加选项的子命令。
+
+| 命令 | 默认路径或行为 | 追加选项传给 |
+|---|---|---|
+| `just catalog-stats` | 统计匹配成绩，不写清单 | `stats` |
+| `just catalog [out]` | 写入 `data/catalog` | `export`（清单） |
+| `just prepare-inspect [manifest]` | 检查 `data/catalog/manifest.jsonl` | `inspect` |
+| `just prepare [manifest] [out]` | 读取同一默认清单，写入 `data/dataset` | `build` |
+| `just trainer-sync` | 按锁文件同步训练环境 | 无 |
+| `just train [dataset]` | 读取 `data/dataset`，自动创建带时间戳的运行目录 | `train.py` |
+| `just train-all [run_name] [dataset]` | 读取 `data/dataset`，训练、评估并导出到 `runs/latest/` 下 | 仅 `train.py` |
+| `just evaluate run_dir [dataset]` | 用 `data/dataset` 评估指定运行目录 | `evaluate.py` |
+| `just export run_dir [dataset]` | 默认从 `data/dataset` 取对照样本，写入 `run_dir/export/` | `export.py` |
+| `just preview run_name beatmap_id` | 在 `runs/<run_name>/previews/` 生成回放 | 无 |
+| `just build-cs-win` | 发布 Windows x64 版清单工具 | 无 |
+
+**追加选项前要填齐前面的位置参数**，即使使用默认路径也一样。例如，训练一轮用 `just train data/dataset --epochs 1`。可用 `just --dry-run train data/dataset --epochs 1` 查看展开后的命令，不启动训练。
+
+`run_name` 只填名称（如 `exp1`），`run_dir` 填目录路径（如 `runs/exp1`）。直接运行 `just` 会执行首个配方 `build-cs-win`。
+
 ---
 
 ## 2. 一键流程速览
@@ -81,9 +103,7 @@ just catalog-stats --data-dir /path/to/lazer --min-stars 3.0 --max-stars 6.5 --m
 just catalog data/catalog --min-stars 3.0 --max-stars 6.5 --min-acc 90 --min-length 30
 
 # 分星级抽样示例：每 0.5* 一档，按 ACC 降序各取前 2000 条
-just catalog data/catalog \
-  --min-stars 3.0 --max-stars 6.5 --min-acc 90 --min-length 30 \
-  --sort acc --star-bucket 0.5 --per-bucket-limit 2000
+just catalog data/catalog --min-stars 3.0 --max-stars 6.5 --min-acc 90 --min-length 30 --sort acc --star-bucket 0.5 --per-bucket-limit 2000
 ```
 
 常用筛选参数（`catalog-stats` 与 `catalog` 通用）：
@@ -95,6 +115,15 @@ just catalog data/catalog \
 - `--star-bucket <步长>` + `--per-bucket-limit <N>`：按星级分档排序截断
 
 产出文件：`data/catalog/manifest.jsonl`、`data/catalog/rejected.jsonl`、`data/catalog/summary.json`。
+
+#### 可选：发布 Windows x64 单文件工具
+
+在本机用 `just catalog` 导出时可跳过此步。若要在另一台 Windows x64 电脑上单独运行清单工具，可执行 `just build-cs-win`，将生成的 `catalog/publish/win-x64/LazerCatalog.exe` 复制过去。目标机需安装 .NET 8 或更高版本的运行时。在该文件所在目录打开 PowerShell，直接调用子命令：
+
+```powershell
+.\LazerCatalog.exe stats --min-acc 90
+.\LazerCatalog.exe export --out data/catalog --min-acc 90
+```
 
 ---
 
@@ -137,7 +166,7 @@ just prepare data/catalog/manifest.jsonl data/dataset --max-frame-gap-ms 50 --mi
 just train-all exp1
 ```
 
-可透传任意训练超参数（例如调小/调大轮数、批大小、CPU 线程数或早停）：
+省略实验名时默认写入 `runs/latest/`。要保留多次实验结果，请使用不同的实验名。`train-all` 已设置 `--run-dir`，无需再传 `--run-dir` 或 `--run-name`。追加的参数只用于训练，如需单独设置评估或导出选项，请用方式 B。
 
 ```sh
 just train-all exp1 data/dataset --epochs 20 --batch-size 128 --lr 0.001 --num-threads 8

@@ -1,19 +1,12 @@
 //! Offline, normal-speed osu!standard movement preview. No source replay is read.
 use crate::{
-    alignment::{Geometry, ModConfig, Vec2, align_beatmap},
+    alignment::{AlignedObjectKind, Geometry, ModConfig, Vec2, align_beatmap},
     decode::load_manifest,
-    features::{SAMPLE_POINTS, reconstruct_target_points},
     inference::Model,
-    segments::preview_features,
+    trajectory::{self, INITIAL},
 };
 use md5::{Digest, Md5};
-use rosu_map::{
-    Beatmap,
-    section::{
-        general::GameMode as MapMode,
-        hit_objects::{CurveBuffers, HitObjectKind},
-    },
-};
+use rosu_map::{Beatmap, section::general::GameMode as MapMode};
 use rosu_replay::{GameMode, Key, Mod, Replay, ReplayEvent, ReplayEventOsu};
 use std::{fs, path::Path};
 
@@ -28,6 +21,23 @@ pub fn run(run_dir: &Path, id: i32) -> Result<(), String> {
     let dir = run_dir.join("previews");
     let bytes = read(&dir.join("model/model.bin"))?;
     let mut model = Model::from_bytes(&bytes)?;
+    let meta: serde_json::Value = serde_json::from_slice(&read(&dir.join("model/model_meta.json"))?)
+        .map_err(|e| e.to_string())?;
+    if let Some(options) = meta.get("sampling") {
+        if let Some(value) = options.get("landing_strength") {
+            model.landing_strength = value.as_f64().ok_or("invalid landing_strength")? as f32;
+            if !model.landing_strength.is_finite() || model.landing_strength < 0. {
+                return Err("invalid landing_strength".into());
+            }
+        }
+        model.temperature = options["temperature"].as_f64().ok_or("invalid temperature")? as f32;
+        model.noise_ms = options["noise_ms"].as_f64().ok_or("invalid noise_ms")? as f32;
+        if !model.temperature.is_finite() || model.temperature < 0.
+            || !model.noise_ms.is_finite() || model.noise_ms <= 0.
+        {
+            return Err("invalid sampling parameters".into());
+        }
+    }
     let catalog = load_manifest(Path::new("data/catalog/manifest.jsonl"), None)?;
     let record = catalog
         .records
@@ -51,7 +61,7 @@ pub fn run(run_dir: &Path, id: i32) -> Result<(), String> {
         is_custom_rate: false,
     };
     let geometry = align_beatmap(&mut map, &mods, |_, detail| detail)?;
-    let (timeline, moves) = generate(&mut map, &geometry, &mut model)?;
+    let (timeline, moves) = generate(&geometry, &mut model)?;
     let name = run_dir.file_name().unwrap_or_default().to_string_lossy();
     let replay = Replay {
         mode: GameMode::Std,
@@ -87,7 +97,7 @@ pub fn run(run_dir: &Path, id: i32) -> Result<(), String> {
     let packed = replay.pack().map_err(|e| e.to_string())?;
     fs::write(&output, packed).map_err(|e| format!("{}: {e}", output.display()))?;
     println!(
-        "{} [{}] | {} objects, {moves} neural moves, {} frames | NF, no keys\n{}",
+        "{} [{}] | {} objects, {moves} neural steps, {} frames | NF, no keys\n{}",
         record.title,
         record.difficulty,
         geometry.objects.len(),
@@ -133,66 +143,83 @@ impl Timeline {
     }
 }
 
-fn interpolate(points: &[Vec2; SAMPLE_POINTS], u: f64) -> Vec2 {
-    let f = u * (SAMPLE_POINTS - 1) as f64;
-    let i = (f as usize).min(SAMPLE_POINTS - 2);
-    points[i].add(points[i + 1].sub(points[i]).scale(f - i as f64))
-}
-
-fn generate(
-    map: &mut Beatmap,
-    g: &Geometry,
-    model: &mut Model,
-) -> Result<(Timeline, usize), String> {
-    let features = preview_features(g);
+fn generate(g: &Geometry, model: &mut Model) -> Result<(Timeline, usize), String> {
+    let clock = trajectory::timeline(&g.objects, &g.breaks, g.preempt_real_ms, model.step_ms);
+    let steps = &clock.steps;
     let mut track = Timeline::default();
-    let mut bufs = CurveBuffers::default();
-    let mut moves = 0;
-    let mut from = Vec2::new(256., 192.);
-    let mut last = g.objects[0].start_time_real_ms.round() as i32 - 600;
-    track.push(last, from)?;
-    for (obj, input) in g.objects.iter().zip(features) {
-        let start = obj.start_time_real_ms.round() as i32;
-        let end = obj.end_time_real_ms.round() as i32;
-        let dest = obj.start_pos;
-        if let Some(x) = input {
-            let points = reconstruct_target_points(from, dest, &model.predict(&x)?);
-            track.span(last, start, |u| interpolate(&points, u))?;
-            moves += 1;
-        } else {
-            model.reset();
-            let depart = last.max(start - 450);
-            track.push(depart, from)?;
-            track.span(depart, start, |u| {
-                from.add(dest.sub(from).scale(u * u * (3. - 2. * u)))
-            })?;
-        }
-        match &mut map.hit_objects[obj.object_index].kind {
-            HitObjectKind::Slider(slider) => {
-                model.reset();
-                let spans = slider.span_count() as f64;
-                let curve = slider.path.borrowed_curve(&mut bufs);
-                track.span(start, end, |u| {
-                    let progress = 1. - ((u * spans) % 2. - 1.).abs();
-                    let p = curve.position_at(progress);
-                    dest.add(Vec2::new(p.x as f64, p.y as f64))
-                })?;
+    let mut from = INITIAL;
+    let mut time = steps.first().ok_or("empty preview timeline")?.start.round() as i32;
+    track.push(time, from)?;
+    // These intervals are excluded when constructing the training sequences.
+    let spinners: Vec<_> = g
+        .objects
+        .iter()
+        .filter(|o| o.kind == AlignedObjectKind::Spinner)
+        .collect();
+    let blocked = |s: &trajectory::Step| {
+        let end = s.points[3].time;
+        let spin = spinners
+            .iter()
+            .copied()
+            .find(|o| s.start < o.end_time_real_ms && end > o.start_time_real_ms);
+        let pause = g
+            .breaks
+            .iter()
+            .any(|b| s.start < b.end_real_ms && end > b.start_real_ms);
+        (spin, pause)
+    };
+    let mut i = 0;
+    let mut count = 0;
+    while i < steps.len() {
+        let (spin, pause) = blocked(&steps[i]);
+        if spin.is_some() || pause {
+            let end = steps[i].points[3].time.round() as i32;
+            if let Some(o) = spin {
+                let pos = |u: f64| {
+                    let t = f64::from(time) + u * f64::from(end - time);
+                    let dt = t - o.start_time_real_ms;
+                    let angle = dt * std::f64::consts::TAU / 200.;
+                    let r = 70. * (dt.min(o.end_time_real_ms - t) / 100.).clamp(0., 1.);
+                    o.start_pos
+                        .add(Vec2::new(angle.cos(), angle.sin()).scale(r))
+                };
+                let offset = from.sub(pos(0.));
+                track.span(time, end, |u| pos(u).add(offset.scale(1. - u)))?;
+                from = pos(1.);
+            } else {
+                track.push(end, from)?;
             }
-            HitObjectKind::Spinner(_) => {
-                track.span(start, end, |u| {
-                    let duration = f64::from(end - start);
-                    let angle = u * duration * std::f64::consts::TAU / 200.;
-                    let radius = 70. * (u.min(1. - u) * duration / 100.).min(1.);
-                    dest.add(Vec2::new(angle.cos(), angle.sin()).scale(radius))
-                })?;
-            }
-            _ => {}
+            time = end;
+            i += 1;
+            continue;
         }
-        from = obj.end_pos;
-        last = end;
+        let first = i;
+        while i < steps.len() && matches!(blocked(&steps[i]), (None, false)) {
+            i += 1;
+        }
+        let segment = &steps[first..i];
+        let notes: Vec<_> = g.objects.iter()
+            .filter(|o| o.kind != AlignedObjectKind::Spinner)
+            .map(|o| o.start_time_real_ms)
+            .filter(|&t| t > segment[0].start && t <= segment.last().unwrap().points[3].time + 0.01)
+            .collect();
+        let labels = model.predict(segment, g.circle_radius, g.preempt_real_ms, &notes);
+        count += segment.len();
+        let frames = segment.iter().zip(labels)
+            .flat_map(|(step, residual)| step.restore(residual, g.circle_radius));
+        for frame in frames {
+            let end = frame.time_real_ms.round() as i32;
+            if end <= time {
+                continue;
+            }
+            let delta = frame.pos.sub(from);
+            track.span(time, end, |u| from.add(delta.scale(u)))?;
+            from = frame.pos;
+            time = end;
+        }
     }
-    track.push(track.time + 1000, from)?;
-    Ok((track, moves))
+    track.push(time + 1000, from)?;
+    Ok((track, count))
 }
 
 #[cfg(test)]

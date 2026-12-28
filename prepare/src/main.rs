@@ -1,6 +1,11 @@
 //! Offline osu!standard replay and beatmap dataset builder (`prepare`, stages B1-B4).
 
 mod alignment;
+mod audit;
+mod v2;
+mod labels;
+mod inventory;
+mod trajectory;
 mod dataset;
 mod decode;
 mod features;
@@ -32,6 +37,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Audit V2 input and compare 32/64 ms reconstruction (JSON on stdout).
+    AuditV2(audit::Args),
+    BuildV2(v2::Args),
     /// Generate a movement-only NoFail replay for one catalogued difficulty.
     Preview { run_dir: PathBuf, beatmap_id: i32 },
     /// Inspect a manifest, verify beatmap/replay decoding (B1) and mod/time alignment (B2) without writing binaries.
@@ -99,6 +107,8 @@ struct BuildArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
+        Command::BuildV2(args) => v2::run(args).map_err(|e| e.to_string()),
+        Command::AuditV2(args) => audit::run(args),
         Command::Preview { run_dir, beatmap_id } => preview::run(&run_dir, beatmap_id),
         Command::Inspect(args) => run_inspect(args),
         Command::Build(args) => run_build(args),

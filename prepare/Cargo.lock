@@ -403,6 +403,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "liblzma",
  "md-5",
  "rosu-map",
  "rosu-replay",

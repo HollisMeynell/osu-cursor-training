@@ -135,8 +135,8 @@ pub struct DecodedScorePair {
 
 /// Load `manifest.jsonl`, computing its SHA-256 and recording line-level JSON/schema errors.
 pub fn load_manifest(path: &Path, limit: Option<usize>) -> Result<ManifestLoadResult, String> {
-    let raw_bytes = fs::read(path)
-        .map_err(|e| format!("failed to read manifest '{}': {e}", path.display()))?;
+    let raw_bytes =
+        fs::read(path).map_err(|e| format!("failed to read manifest '{}': {e}", path.display()))?;
     let manifest_sha256 = hex_lower(&Sha256::digest(&raw_bytes));
 
     let file = File::open(path)
@@ -204,6 +204,15 @@ pub fn decode_score_pair(
     record: ManifestRecord,
     files_dir: Option<&Path>,
 ) -> Result<DecodedScorePair, ScoreFailure> {
+    decode_pair(record, files_dir, None)
+}
+
+/// V2 captures the header even on parser failure and checks the frame stream strictly.
+pub fn decode_pair(
+    record: ManifestRecord,
+    files_dir: Option<&Path>,
+    version: Option<&mut u32>,
+) -> Result<DecodedScorePair, ScoreFailure> {
     let manifest_fmt = if record.replay_format.is_empty() {
         "unknown".to_string()
     } else {
@@ -247,9 +256,7 @@ pub fn decode_score_pair(
 
     let beatmap_md5_actual = hex_lower(&Md5::digest(&beatmap_bytes));
     if !record.beatmap_md5.is_empty()
-        && !record
-            .beatmap_md5
-            .eq_ignore_ascii_case(&beatmap_md5_actual)
+        && !record.beatmap_md5.eq_ignore_ascii_case(&beatmap_md5_actual)
     {
         return Err(make_err(
             "beatmap_md5_mismatch_manifest",
@@ -317,6 +324,10 @@ pub fn decode_score_pair(
         replay_bytes[3],
         replay_bytes[4],
     ]);
+    let strict = version.is_some();
+    if let Some(v) = version {
+        *v = raw_version;
+    }
     if raw_mode > 3 {
         return Err(make_err(
             "unsupported_replay_format",
@@ -340,8 +351,14 @@ pub fn decode_score_pair(
         ));
     }
 
+    if strict {
+        check_frame_stream(&replay_bytes)
+            .map_err(|e| make_err("invalid_frame_stream", e.to_string()))?;
+    }
     let replay = Replay::from_bytes(&replay_bytes).map_err(|err| {
-        let reason = classify_replay_error(&err, &manifest_fmt);
+        let reason = if strict && matches!(&err, ReplayError::Parse(s) if s.starts_with("Invalid time:")) {
+            "invalid_life_bar_time"
+        } else { classify_replay_error(&err, &manifest_fmt) };
         make_err(
             reason,
             format!(
@@ -379,7 +396,9 @@ pub fn decode_score_pair(
 
     // Cross-check replay header beatmap MD5 against the actual .osu file.
     if !replay.beatmap_hash.is_empty()
-        && !replay.beatmap_hash.eq_ignore_ascii_case(&beatmap_md5_actual)
+        && !replay
+            .beatmap_hash
+            .eq_ignore_ascii_case(&beatmap_md5_actual)
     {
         return Err(make_err(
             "beatmap_md5_mismatch_replay",
@@ -540,4 +559,64 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+// rosu-replay 0.3.0 silently skips records with a field count other than four.
+// Validate the compressed payload separately for V2, leaving the V1 parser unchanged.
+fn check_frame_stream(mut bytes: &[u8]) -> Result<(), ReplayError> {
+    use std::io::Read;
+    let mut header = rosu_replay::unpacker::Unpacker::new(&mut bytes);
+    header.unpack_byte()?;
+    header.unpack_int()?;
+    for _ in 0..3 {
+        header.unpack_string()?;
+    }
+    for _ in 0..6 {
+        header.unpack_short()?;
+    }
+    header.unpack_int()?;
+    header.unpack_short()?;
+    header.unpack_byte()?;
+    header.unpack_int()?;
+    header.unpack_string()?;
+    header.unpack_long()?;
+    let n = header.unpack_int()? as usize;
+    let data = bytes.get(..n).ok_or(ReplayError::UnexpectedEof)?;
+    let mut raw = Vec::new();
+    const LIMIT: u64 = 256 * 1024 * 1024;
+    liblzma::read::XzDecoder::new_multi_decoder(data)
+        .take(LIMIT + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > LIMIT {
+        return Err(ReplayError::InvalidFormat("oversized frame stream".into()));
+    }
+    let raw = raw.strip_suffix(b",").unwrap_or(&raw);
+    for (i, frame) in raw.split(|&b| b == b',').enumerate() {
+        if frame.iter().filter(|&&b| b == b'|').count() != 3 {
+            return Err(ReplayError::InvalidFormat(format!("malformed frame {i}")));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rosu_replay::unpacker::Unpacker;
+
+    #[test]
+    fn fractional_life_time_is_not_a_cursor_delta() {
+        // Anonymous single-state reproduction from a v30000019 life graph.
+        let mut input = Unpacker::new(&b"\x0b\x0a4803.72|1,"[..]);
+        assert!(
+            input
+                .unpack_life_bar()
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid time:")
+        );
+        let (events, _) =
+            Unpacker::<&[u8]>::parse_replay_data("17|0|0|0,0|1|1|1", rosu_replay::GameMode::Std)
+                .unwrap();
+        assert_eq!(events.len(), 2);
+    }
 }

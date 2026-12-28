@@ -31,7 +31,7 @@ prepare-inspect manifest="data/catalog/manifest.jsonl" *args:
 
 # Process a manifest.jsonl with the Rust prepare pipeline and export the dataset to out
 prepare manifest="data/catalog/manifest.jsonl" out="data/dataset" *args:
-    cargo run --release --manifest-path prepare/Cargo.toml -- build \
+    uv run --project trainer --locked python trainer/prepare.py \
         --manifest "{{manifest}}" \
         --out "{{out}}" \
         {{args}}
@@ -40,7 +40,7 @@ prepare manifest="data/catalog/manifest.jsonl" out="data/dataset" *args:
 trainer-sync:
     uv sync --project trainer --locked
 
-# Train the GRU + MDN cursor trajectory model on CPU (writes to runs/run_<timestamp> unless --run-dir/--run-name is passed)
+# Train continuous cursor residuals on CPU (writes to runs/run_<timestamp> unless --run-dir/--run-name is passed)
 train dataset="data/dataset" *args:
     uv run --project trainer --locked python trainer/train.py \
         --dataset "{{dataset}}" \
@@ -61,12 +61,12 @@ export run_dir dataset="data/dataset" *args:
         {{args}}
 
 # Export the best checkpoint and generate a movement-only NoFail replay.
-preview run_name beatmap_id:
-    uv run --project trainer --locked python trainer/export.py --run-dir "runs/{{run_name}}" --out-dir "runs/{{run_name}}/previews/model" --num-val-seqs 0
+preview run_name beatmap_id *args:
+    uv run --project trainer --locked python trainer/export.py --run-dir "runs/{{run_name}}" --out-dir "runs/{{run_name}}/previews/model" {{args}}
     cargo run --release --manifest-path prepare/Cargo.toml -- preview "runs/{{run_name}}" "{{beatmap_id}}"
 
 # Run full training -> evaluation -> export workflow into runs/<run_name>
 train-all run_name="latest" dataset="data/dataset" *args:
-    uv run --project trainer --locked python trainer/train.py --dataset "{{dataset}}" --run-dir "runs/{{run_name}}" {{args}}
+    uv run --project trainer --locked python trainer/train.py --dataset "{{dataset}}" --run-dir "runs/{{run_name}}" --num-threads 32 --batch-size 256 {{args}}
     uv run --project trainer --locked python trainer/evaluate.py --run-dir "runs/{{run_name}}" --dataset "{{dataset}}"
     uv run --project trainer --locked python trainer/export.py --run-dir "runs/{{run_name}}" --dataset "{{dataset}}"

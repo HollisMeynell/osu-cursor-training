@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use rosu_map::section::hit_objects::{CurveBuffers, HitObjectKind};
+use rosu_map::section::hit_objects::{Curve, CurveBuffers, HitObjectKind};
 use rosu_replay::{Mod as LegacyMod, Replay};
 
 use crate::decode::{DecodedScorePair, ManifestMod, ScoreFailure};
@@ -102,6 +102,7 @@ pub struct AlignedObject {
     pub start_time_real_ms: f64,
     pub end_time_real_ms: f64,
     pub stack_height: i32,
+    pub slider: Option<(i32, Curve)>,
 }
 
 /// Break period on the unified real-time millisecond axis.
@@ -283,6 +284,7 @@ pub fn align_beatmap<E>(
                     start_time_map,
                     end_time_map: start_time_map,
                     stack_height: 0,
+                    slider: None,
                 });
             }
             HitObjectKind::Slider(slider) => {
@@ -340,6 +342,7 @@ pub fn align_beatmap<E>(
                     start_time_map,
                     end_time_map: start_time_map + duration_map,
                     stack_height: 0,
+                    slider: Some((span_count, curve.to_owned_curve())),
                 });
             }
             HitObjectKind::Spinner(spinner) => {
@@ -357,6 +360,7 @@ pub fn align_beatmap<E>(
                     start_time_map,
                     end_time_map: start_time_map + duration_map,
                     stack_height: 0,
+                    slider: None,
                 });
             }
             HitObjectKind::Hold(_) => {
@@ -401,6 +405,7 @@ pub fn align_beatmap<E>(
                 start_time_real_ms: obj.start_time_map * inv_rate,
                 end_time_real_ms: obj.end_time_map * inv_rate,
                 stack_height: obj.stack_height,
+                slider: obj.slider,
             }
         })
         .collect();
@@ -773,6 +778,7 @@ fn check_legacy_mod_bits(bits: LegacyMod, primary: &ModConfig) -> Result<(), (St
 }
 
 struct PreStackObject {
+    slider: Option<(i32, Curve)>,
     object_index: usize,
     kind: AlignedObjectKind,
     start_pos: Vec2,
