@@ -245,7 +245,7 @@ impl Model {
             }
         }
         let mut a = 0;
-        outputs
+        let mut labels: Vec<Labels> = outputs
             .into_iter()
             .enumerate()
             .map(|(i, y)| {
@@ -267,7 +267,47 @@ impl Model {
                     pos
                 })
             })
-            .collect()
+            .collect();
+        smooth_jumps(&mut labels, &raw, steps, notes);
+        labels
+    }
+}
+
+// Match trainer/model.py: interpolate in playfield space on the actual time grid.
+fn smooth_jumps(labels: &mut [Labels], raw: &[[f32; 51]], steps: &[Step], notes: &[f64]) {
+    let points = labels.as_flattened_mut();
+    let mut next = points.to_vec();
+    let mut updates = Vec::new();
+    for i in 1..points.len().saturating_sub(1) {
+        let row = &raw[i / 4];
+        let t = steps[i / 4].points[i % 4].time;
+        let n = notes.partition_point(|&head| head < t - 0.01);
+        if row[27] > 0. || notes.get(n).is_some_and(|&head| head <= t + 0.01) {
+            continue;
+        }
+        let left = row[0] / 4.;
+        let right = raw[(i + 1) / 4][0] / 4.;
+        if left <= 0. || right <= 0. {
+            continue;
+        }
+        let u = left / (left + right);
+        let weight = (64. / (left * right).max(1.)).min(0.5);
+        // Convert the reference's deviation from the line into radius units.
+        let q = |k: usize, d: usize| raw[k / 4][3 + 6 * (k % 4) + d];
+        let correction: [f32; 2] = std::array::from_fn(|d| {
+            (q(i - 1, d) + u * (q(i + 1, d) - q(i - 1, d)) - q(i, d)) / row[1]
+        });
+        updates.push((i, u, weight, correction));
+    }
+    for _ in 0..6 {
+        for &(i, u, weight, correction) in &updates {
+            for (d, offset) in correction.into_iter().enumerate() {
+                let a = points[i - 1][d];
+                let line = a + u * (points[i + 1][d] - a) + offset;
+                next[i][d] = points[i][d] + weight * (line - points[i][d]);
+            }
+        }
+        points.copy_from_slice(&next);
     }
 }
 

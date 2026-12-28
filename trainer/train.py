@@ -139,7 +139,7 @@ def epoch(net, data, args, opt=None):
                 weight = w[:, a:b].sum().item()
                 if not weight:
                     continue
-                value = loss(params, y[:, a:b], w[:, a:b], v[:, a:b], notes[:, a:b])
+                value = loss(params, y[:, a:b], w[:, a:b], v[:, a:b], notes[:, a:b], x[:, a:b])
                 if a // args.seq_len in groups:
                     value = value + .25 * slider_loss(net, x, y, groups[a // args.seq_len])
                 if opt:

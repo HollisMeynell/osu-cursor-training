@@ -102,14 +102,36 @@ class ResidualTrajectoryModel(nn.Module):
                 offsets[b] = torch.lerp(values[left], values[right], blend)
             residual = residual + offsets.reshape_as(mean)
         q = features[..., 3:27].reshape(*features.shape[:2], 4, 6)[..., :2]
-        return q + features[..., 1:2].unsqueeze(2) * residual
+        positions = q + features[..., 1:2].unsqueeze(2) * residual
+        return smooth_jumps(positions, features, note_indices)
+
+
+def smooth_jumps(positions, features, note_indices):
+    """Relax absolute positions toward constant velocity, keeping heads and sliders fixed."""
+    if note_indices is None:
+        return positions
+    p = positions.flatten(1, 2)
+    dt = (features[..., 0] / 4).repeat_interleave(4, 1)
+    fixed = (features[..., 27] > 0).repeat_interleave(4, 1)
+    for b, indices in enumerate(note_indices):
+        fixed[b, torch.as_tensor(indices, device=p.device, dtype=torch.long)] = True
+    left, right = dt[:, 1:-1], dt[:, 2:]
+    u = (left / (left + right).clamp_min(1e-6)).unsqueeze(-1)
+    weight = (64 / (left * right).clamp_min(1)).clamp_max(.5)
+    weight = weight.masked_fill(fixed[:, 1:-1] | (left <= 0) | (right <= 0), 0)
+    # Jacobi passes, mirrored in prepare/src/inference.rs.
+    for _ in range(6):
+        line = torch.lerp(p[:, :-2], p[:, 2:], u)
+        middle = torch.lerp(p[:, 1:-1], line, weight.unsqueeze(-1))
+        p = torch.cat((p[:, :1], middle, p[:, -1:]), 1)
+    return p.reshape_as(positions)
 
 
 def landing_params(raw):
     return raw[..., :2], F.softplus(raw[..., 2:4]) + .01, .95 * raw[..., 4].tanh()
 
 
-def loss(params, y, w, velocity, notes):
+def loss(params, y, w, velocity, notes, features):
     mean, scale, rho, landing = params
     z = (y - mean) / scale
     previous = F.pad(z.flatten(1, 2)[:, :-1], (0, 0, 1, 0)).reshape_as(z)
@@ -126,6 +148,18 @@ def loss(params, y, w, velocity, notes):
     marginal = scale.log() + 3 * torch.log1p(z.square() / 5)
     position = F.smooth_l1_loss(mean, y, reduction="none", beta=0.4)
     trajectory = ((nll + marginal + position).mean((2, 3)) * w).sum() / w.sum().clamp_min(1)
+    # The reference cancels in predicted minus observed velocity. Normalize
+    # to an 8 ms displacement, limiting amplification on tiny event intervals.
+    error = (mean - y).flatten(1, 2)
+    delta = error.diff(dim=1)
+    dt = (features[..., 0] * 16).repeat_interleave(4, 1)[:, 1:]
+    speed = delta * (8 / dt.clamp_min(2)).unsqueeze(-1)
+    jump = (features[..., 29] == 0) & (w > 0)
+    links = valid[:, 1:] & jump[:, :-1] & jump[:, 1:]
+    weights = (w * jump).repeat_interleave(4, 1)[:, 1:]
+    weights[:, 3::4] *= links
+    penalty = F.smooth_l1_loss(speed, torch.zeros_like(speed), beta=.1, reduction="none")
+    trajectory = trajectory + .5 * (penalty.mean(-1) * weights).sum() / weights.sum().clamp_min(1)
     mask = notes & (w > 0)
     mu, std, corr = landing_params(landing[mask])
     dx, dy = ((y[:, :, -1][mask] - mu) / std).unbind(-1)

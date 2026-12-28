@@ -42,6 +42,8 @@ enum Command {
     BuildV2(v2::Args),
     /// Generate a movement-only NoFail replay for one catalogued difficulty.
     Preview { run_dir: PathBuf, beatmap_id: i32 },
+    /// Generate a movement-only NoFail replay directly from a local .osu file.
+    PreviewOsu { run_dir: PathBuf, osu_path: PathBuf },
     /// Inspect a manifest, verify beatmap/replay decoding (B1) and mod/time alignment (B2) without writing binaries.
     Inspect(InspectArgs),
     /// Run the full B1-B4 pipeline and write samples.bin, weights.bin, sequences.jsonl, rejected_scores.jsonl, and meta.json.
@@ -110,6 +112,7 @@ fn main() -> ExitCode {
         Command::BuildV2(args) => v2::run(args).map_err(|e| e.to_string()),
         Command::AuditV2(args) => audit::run(args),
         Command::Preview { run_dir, beatmap_id } => preview::run(&run_dir, beatmap_id),
+        Command::PreviewOsu { run_dir, osu_path } => preview::run_osu(&run_dir, &osu_path),
         Command::Inspect(args) => run_inspect(args),
         Command::Build(args) => run_build(args),
     };

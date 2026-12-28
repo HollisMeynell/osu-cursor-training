@@ -18,6 +18,26 @@ pub fn run(run_dir: &Path, id: i32) -> Result<(), String> {
     if id <= 0 {
         return Err("expected a positive beatmap ID".into());
     }
+    let catalog = load_manifest(Path::new("data/catalog/manifest.jsonl"), None)?;
+    let record = catalog
+        .records
+        .iter()
+        .find(|r| r.beatmap_id == Some(id))
+        .ok_or_else(|| format!("beatmap {id} missing from catalog; refresh with just catalog"))?;
+    render(run_dir, Path::new(&record.beatmap_path), &id.to_string(), Some(&record.beatmap_md5))
+}
+
+pub fn run_osu(run_dir: &Path, path: &Path) -> Result<(), String> {
+    let stem = path.file_stem().ok_or("expected a .osu file path")?;
+    render(run_dir, path, &stem.to_string_lossy(), None)
+}
+
+fn render(run_dir: &Path, path: &Path, stem: &str, expected_md5: Option<&str>) -> Result<(), String> {
+    let data = read(path)?;
+    let hash = format!("{:x}", Md5::digest(&data));
+    if expected_md5.is_some_and(|expected| !hash.eq_ignore_ascii_case(expected)) {
+        return Err("beatmap MD5 mismatch; refresh catalog".into());
+    }
     let dir = run_dir.join("previews");
     let bytes = read(&dir.join("model/model.bin"))?;
     let mut model = Model::from_bytes(&bytes)?;
@@ -37,17 +57,6 @@ pub fn run(run_dir: &Path, id: i32) -> Result<(), String> {
         {
             return Err("invalid sampling parameters".into());
         }
-    }
-    let catalog = load_manifest(Path::new("data/catalog/manifest.jsonl"), None)?;
-    let record = catalog
-        .records
-        .iter()
-        .find(|r| r.beatmap_id == Some(id))
-        .ok_or_else(|| format!("beatmap {id} missing from catalog; refresh with just catalog"))?;
-    let data = read(Path::new(&record.beatmap_path))?;
-    let hash = format!("{:x}", Md5::digest(&data));
-    if !hash.eq_ignore_ascii_case(&record.beatmap_md5) {
-        return Err("beatmap MD5 mismatch; refresh catalog".into());
     }
     let mut map = Beatmap::from_bytes(&data).map_err(|e| e.to_string())?;
     if map.mode != MapMode::Osu || map.hit_objects.is_empty() {
@@ -93,13 +102,13 @@ pub fn run(run_dir: &Path, id: i32) -> Result<(), String> {
         rng_seed: Some(42),
         lazer_score_info: None,
     };
-    let output = dir.join(format!("{id}.osr"));
+    let output = dir.join(format!("{stem}.osr"));
     let packed = replay.pack().map_err(|e| e.to_string())?;
     fs::write(&output, packed).map_err(|e| format!("{}: {e}", output.display()))?;
     println!(
-        "{} [{}] | {} objects, {moves} neural steps, {} frames | NF, no keys\n{}",
-        record.title,
-        record.difficulty,
+        "{} [{}] | {} objects, {moves} neural steps, {} frames | NF, alternating keys\n{}",
+        map.title,
+        map.version,
         geometry.objects.len(),
         replay.replay_data.len(),
         output.display()
@@ -111,9 +120,33 @@ pub fn run(run_dir: &Path, id: i32) -> Result<(), String> {
 struct Timeline {
     time: i32,
     events: Vec<ReplayEvent>,
+    changes: std::collections::VecDeque<(i32, u32, bool)>,
+    keys: u32,
+    position: Option<Vec2>,
 }
 
 impl Timeline {
+    // Legacy standard keyboard frames also carry the corresponding mouse bit.
+    fn with_keys(objects: &[(i32, Option<i32>)]) -> Self {
+        let buttons = [
+            Key::K1.value() | Key::M1.value(),
+            Key::K2.value() | Key::M2.value(),
+        ];
+        let mut changes = Vec::with_capacity(objects.len() * 2);
+        for (i, &(start, tail)) in objects.iter().enumerate() {
+            let button = buttons[i % 2];
+            // Hold through the tail. Leave an up frame before reusing this key.
+            let mut release = tail.map_or(start + 36, |end| end + 1);
+            if let Some(&(next, _)) = objects.get(i + 2) {
+                release = release.min(next - 1);
+            }
+            changes.push((start, button, true));
+            changes.push((release.max(start + 1), button, false));
+        }
+        changes.sort_by_key(|&(t, _, down)| (t, down));
+        Self { changes: changes.into(), ..Self::default() }
+    }
+
     fn push(&mut self, t: i32, p: Vec2) -> Result<(), String> {
         if !p.is_finite() {
             return Err(format!("invalid cursor at {t}ms"));
@@ -121,14 +154,42 @@ impl Timeline {
         if !self.events.is_empty() && t <= self.time {
             return Ok(());
         }
+        // Split movement intervals at input edges, including those between 4 ms frames.
+        let start = self.time;
+        let from = self.position.unwrap_or(p);
+        while let Some(&(at, _, _)) = self.changes.front() {
+            if at > t {
+                break;
+            }
+            while let Some(&(time, button, down)) = self.changes.front() {
+                if time != at {
+                    break;
+                }
+                self.changes.pop_front();
+                if down {
+                    self.keys |= button;
+                } else {
+                    self.keys &= !button;
+                }
+            }
+            if at < t && at > start && self.position.is_some() {
+                let u = f64::from(at - start) / f64::from(t - start);
+                self.emit(at, from.add(p.sub(from).scale(u)));
+            }
+        }
+        self.emit(t, p);
+        Ok(())
+    }
+
+    fn emit(&mut self, t: i32, p: Vec2) {
         self.events.push(ReplayEvent::Osu(ReplayEventOsu {
             time_delta: t - self.time,
             x: p.x as f32,
             y: p.y as f32,
-            keys: Key(0),
+            keys: Key(self.keys),
         }));
         self.time = t;
-        Ok(())
+        self.position = Some(p);
     }
 
     // Include the exact rounded endpoint even when the duration isn't a multiple of 4 ms.
@@ -146,7 +207,12 @@ impl Timeline {
 fn generate(g: &Geometry, model: &mut Model) -> Result<(Timeline, usize), String> {
     let clock = trajectory::timeline(&g.objects, &g.breaks, g.preempt_real_ms, model.step_ms);
     let steps = &clock.steps;
-    let mut track = Timeline::default();
+    let objects: Vec<_> = g.objects.iter().map(|o| {
+        let tail = (o.kind != AlignedObjectKind::Circle)
+            .then(|| o.end_time_real_ms.ceil() as i32);
+        (o.start_time_real_ms.round() as i32, tail)
+    }).collect();
+    let mut track = Timeline::with_keys(&objects);
     let mut from = INITIAL;
     let mut time = steps.first().ok_or("empty preview timeline")?.start.round() as i32;
     track.push(time, from)?;
@@ -225,6 +291,25 @@ fn generate(g: &Geometry, model: &mut Model) -> Result<(Timeline, usize), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alternating_edges_split_motion_and_hold_through_tails() {
+        let mut track = Timeline::with_keys(&[(3, None), (13, Some(50)), (33, Some(70))]);
+        track.push(0, Vec2::default()).unwrap();
+        track.span(0, 80, |u| Vec2::new(80. * u, 0.)).unwrap();
+        let (mut t, mut keys) = (0, 0);
+        let mut edges = vec![];
+        for event in track.events {
+            let ReplayEvent::Osu(f) = event else { panic!() };
+            t += f.time_delta;
+            assert_eq!(f.x, t as f32);
+            if keys != f.keys.value() {
+                keys = f.keys.value();
+                edges.push((t, keys));
+            }
+        }
+        assert_eq!(edges, [(3, 5), (13, 15), (32, 10), (33, 15), (51, 5), (71, 0)]);
+    }
+
     #[test]
     fn timeline_keeps_endpoints_and_no_keys() {
         let mut track = Timeline::default();
