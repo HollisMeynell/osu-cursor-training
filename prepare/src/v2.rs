@@ -27,7 +27,7 @@ pub struct Args {
     out: PathBuf,
     #[arg(long, default_value_t = 1)]
     threads: usize,
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 32)]
     step: u32,
     #[arg(long)]
     benchmark: bool,
@@ -60,7 +60,7 @@ struct Batch {
 fn encode(input: &Input, ms: f64) -> Batch {
     let s = &input.score;
     let mut out = Batch::default();
-    let clock = timeline(&s.objects, &s.breaks, s.preempt_real_ms, ms);
+    let clock = timeline(&s.objects, &s.breaks, s.preempt_real_ms, s.circle_radius, ms);
     let mut blocked = Vec::new();
     for (i, o) in s.objects.iter().enumerate() {
         if o.kind == Kind::Spinner {
@@ -143,6 +143,9 @@ fn encode(input: &Input, ms: f64) -> Batch {
             }
         }
         for x in step.slider {
+            put(x.into());
+        }
+        for x in step.context {
             put(x.into());
         }
         row += 1;
@@ -302,7 +305,7 @@ pub fn run(args: Args) -> ResultV<()> {
                 writeln!(rejected, "{x}")?
             }
             bin.write_all(&batch.bytes)?;
-            rows += batch.bytes.len() / 244;
+            rows += batch.bytes.len() / 292;
             valid += batch.valid;
             speed += batch.speed;
         }
@@ -327,7 +330,7 @@ pub fn run(args: Args) -> ResultV<()> {
             serde_json::to_vec_pretty(&table)?,
         )?;
     }
-    let meta = json!({"schema":"cursor-v2.2","split":split,"scores":jobs.len(),"manifest":manifest.manifest_sha256,"frozen":summary["sha256"],"sha256":hashes,"step_ms":args.step,"stride":244,"rows":rows,"positions":valid,"velocities":speed,"events":count,"arrivals":arrivals,"presses":presses,"thresholds":{"gap_ms":64,"sparse_ms":32,"window_ms":50,"pullback_r":0.1,"still_r":0.5,"departure_ms":24}});
+    let meta = json!({"schema":"cursor-v2.3","split":split,"scores":jobs.len(),"manifest":manifest.manifest_sha256,"frozen":summary["sha256"],"sha256":hashes,"step_ms":args.step,"stride":292,"rows":rows,"positions":valid,"velocities":speed,"events":count,"arrivals":arrivals,"presses":presses,"thresholds":{"gap_ms":64,"sparse_ms":32,"window_ms":50,"pullback_r":0.1,"still_r":0.5,"departure_ms":24}});
     let mut meta = meta;
     if args.full {
         meta["full"] = json!(true);

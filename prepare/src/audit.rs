@@ -166,7 +166,7 @@ pub fn compare(s: &AlignedScore, ms: f64, out: &mut Report, nearest: bool, hold:
         .filter_map(|(i, f)| (!hold || i % 5 != 2).then_some(*f))
         .collect();
     let frames = &support;
-    let clock = timeline(&s.objects, &s.breaks, s.preempt_real_ms, ms);
+    let clock = timeline(&s.objects, &s.breaks, s.preempt_real_ms, s.circle_radius, ms);
     out.scores += 1;
     out.knots += clock.knots.len() as u64;
     out.steps += clock.steps.len() as u64;

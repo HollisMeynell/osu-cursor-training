@@ -115,6 +115,7 @@ pub struct Reference {
 pub struct Step {
     pub start: f64,
     pub slider: [f32; 24],
+    pub context: [f32; 12],
     pub points: [Reference; POINTS],
     pub warmup: bool,
 }
@@ -228,13 +229,27 @@ impl Sweep<'_> {
     }
 }
 
+fn slider_extent(o: &AlignedObject) -> f64 {
+    let Some((_, curve)) = &o.slider else { return 0. };
+    let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in curve.path() {
+        let (x, y) = (f64::from(p.x), f64::from(p.y));
+        lo = Vec2::new(lo.x.min(x), lo.y.min(y));
+        hi = Vec2::new(hi.x.max(x), hi.y.max(y));
+    }
+    if lo.x.is_finite() { lo.dist(hi) } else { 0. }
+}
+
 pub fn timeline(
     objects: &[AlignedObject],
     breaks: &[BreakSpanReal],
     preempt: f64,
+    radius: f64,
     max_ms: f64,
 ) -> Timeline {
     assert!(max_ms.is_finite() && max_ms > 0.);
+    let radius = radius.max(1.);
     if objects.is_empty() {
         return Timeline {
             knots: vec![],
@@ -313,11 +328,61 @@ pub fn timeline(
                     start + (end - start) * (j + 1) as f64 / POINTS as f64
                 })
             });
-            let slider = sweep.active.iter().rev()
+            let active_slider = sweep.active.iter().rev()
                 .find(|o| o.start_time_real_ms <= start && o.slider.is_some())
-                .map_or([0.; 24], |o| slider_features(o, start, end));
+                .copied();
+            let slider = active_slider.map_or([0.; 24], |o| slider_features(o, start, end));
+            let mut context = [0f32; 12];
+            if k == count {
+                for ev in &pair[1].events {
+                    match ev {
+                        Event::Circle(_) => context[0] = 1.,
+                        Event::Head(_) => context[1] = 1.,
+                        Event::Repeat(_, _) => context[2] = 1.,
+                        Event::Tail(_) => context[3] = 1.,
+                        _ => {}
+                    }
+                }
+            }
+            let (time_since_prev, time_to_next, jump_progress, jump_dist_r, jump_speed, ball_range_r, slider_speed) =
+                if let Some(sl) = active_slider {
+                    let next_idx = sorted.partition_point(|x| x.start_time_real_ms <= sl.start_time_real_ms);
+                    let next = sorted.get(next_idx).copied();
+                    let since = (end - sl.start_time_real_ms).max(0.);
+                    let to_next = next.map_or(2000., |n| (n.start_time_real_ms - end).max(0.));
+                    let j_dist = next.map_or(0., |n| sl.end_pos.dist(n.start_pos) / radius);
+                    let j_dt = next.map_or(1000., |n| (n.start_time_real_ms - sl.end_time_real_ms).max(1.));
+                    let j_spd = j_dist / (j_dt / 100.);
+                    let (n_spans, curve) = sl.slider.as_ref().unwrap();
+                    let dur = (sl.end_time_real_ms - sl.start_time_real_ms).max(1.);
+                    let s_spd = (curve.dist() * f64::from(*n_spans) / radius) / (dur / 100.);
+                    let b_range = slider_extent(sl) / radius;
+                    (since, to_next, 0., j_dist, j_spd, b_range, s_spd)
+                } else {
+                    let prev_obj = sweep.last;
+                    let next_idx = sorted.partition_point(|x| x.start_time_real_ms < end);
+                    let next = sorted.get(next_idx).copied();
+                    let t_prev = prev_obj.map_or(approach, |p| p.end_time_real_ms);
+                    let pos_prev = prev_obj.map_or(INITIAL, |p| p.end_pos);
+                    let since = (end - t_prev).max(0.);
+                    let to_next = next.map_or(2000., |n| (n.start_time_real_ms - end).max(0.));
+                    let total_dt = next.map_or(0., |n| (n.start_time_real_ms - t_prev).max(0.));
+                    let prog = if total_dt > 0. { ((end - t_prev) / total_dt).clamp(0., 1.) } else { 0. };
+                    let j_dist = next.map_or(0., |n| pos_prev.dist(n.start_pos) / radius);
+                    let j_spd = if total_dt > 0. { j_dist / (total_dt.max(1.) / 100.) } else { 0. };
+                    (since, to_next, prog, j_dist, j_spd, 0., 0.)
+                };
+            context[4] = (time_since_prev / 500.).clamp(0., 4.) as f32;
+            context[5] = (time_to_next / 500.).clamp(0., 4.) as f32;
+            context[6] = jump_progress as f32;
+            context[7] = jump_dist_r.clamp(0., 20.) as f32;
+            context[8] = jump_speed.clamp(0., 20.) as f32;
+            context[9] = points[3].incoming.dot(points[3].outgoing).clamp(-1., 1.) as f32;
+            context[10] = ball_range_r.clamp(0., 20.) as f32;
+            context[11] = slider_speed.clamp(0., 20.) as f32;
             steps.push(Step {
                 slider,
+                context,
                 start,
                 points,
                 warmup: start <= approach,
@@ -459,7 +524,7 @@ SliderMultiplier:1
             start_real_ms: 1000. / 1.5,
             end_real_ms: 700.,
         }];
-        let clock = timeline(&g.objects, &breaks, g.preempt_real_ms, 64.);
+        let clock = timeline(&g.objects, &breaks, g.preempt_real_ms, g.circle_radius, 64.);
         let k = clock
             .knots
             .iter()
@@ -480,10 +545,10 @@ SliderMultiplier:1
     #[test]
     fn stationary_cursor_survives_reversal_and_unbounded_residuals() {
         let g = geometry(0.75, false);
-        let clock = timeline(&g.objects, &[], g.preempt_real_ms, 64.);
+        let clock = timeline(&g.objects, &[], g.preempt_real_ms, g.circle_radius, 64.);
         let mut reversed = g.objects.clone();
         reversed.reverse();
-        let inference = timeline(&reversed, &[], g.preempt_real_ms, 64.);
+        let inference = timeline(&reversed, &[], g.preempt_real_ms, g.circle_radius, 64.);
         assert_eq!(clock.steps.len(), inference.steps.len());
         let pos = Vec2::new(490., 340.);
         let mut prev = None;
@@ -543,7 +608,7 @@ SliderMultiplier:1
             o.start_pos = INITIAL;
             o.end_pos = INITIAL;
         }
-        let clock = timeline(&objects, &[], g.preempt_real_ms, 32.);
+        let clock = timeline(&objects, &[], g.preempt_real_ms, g.circle_radius, 32.);
         for step in clock.steps {
             assert_eq!(
                 step.encode([INITIAL; POINTS], g.circle_radius),

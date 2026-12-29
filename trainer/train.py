@@ -1,6 +1,7 @@
 """Train continuous cursor residuals from prepared fit and dev sequences."""
 import argparse
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -10,7 +11,17 @@ import torch
 from torch import nn
 
 from dataset_v2 import DatasetV2
-from model import ResidualTrajectoryModel, geometry, loss, sampling_args, sampling_options
+from model import (
+    ARCHITECTURE,
+    CTX_START,
+    HALO,
+    SLIDER_START,
+    ResidualTrajectoryModel,
+    geometry,
+    loss,
+    sampling_args,
+    sampling_options,
+)
 
 DEFAULT_RUNS_ROOT = Path("runs")
 
@@ -51,8 +62,8 @@ def batches(ds, shuffle, batch_size):
 
 
 def slider_groups(x, w, chunk):
-    """Index complete objects once, including those spanning multiple TBPTT chunks."""
-    slider = x[..., 29:]
+    """Index complete objects once, including those spanning multiple chunks."""
+    slider = x[..., SLIDER_START:]
     body = slider[..., 0] > 0
     # Runs end at a tail, a missing step or a discontinuity in object progress.
     linked = body[:, 1:] & body[:, :-1] & (slider[:, 1:, 3] == slider[:, :-1, 4])
@@ -70,23 +81,22 @@ def slider_groups(x, w, chunk):
 
 
 def slider_loss(net, x, y, groups):
-    """Replay complete sliders with context, without truncating at training boundaries."""
+    """Replay complete sliders with full bidirectional context, upweighting fast/buzz sliders."""
     total = x.new_zeros(())
-    count = 0
+    weight_sum = x.new_zeros(())
     for rows in groups.values():
         lane, first, last = torch.tensor(rows).T
         length = last - first + 1
         width = int(length.max())
-        # Include the head and preceding movement, plus convolution lookahead.
-        offsets = torch.arange(-8, width + 3)
+        offsets = torch.arange(-HALO, width + HALO)
         idx = first[:, None] + offsets
         valid = (idx >= 0) & (idx < x.size(1))
         idx = idx.clamp(0, x.size(1) - 1)
         window = x[lane[:, None], idx] * valid.unsqueeze(-1)
-        params, _ = net(window)
-        pred = params[0][:, 8:8 + width]
-        target = y[lane[:, None], idx[:, 8:8 + width]]
-        features = window[:, 8:8 + width]
+        params = net(window, start=HALO, length=width)
+        pred = params[0]
+        target = y[lane[:, None], idx[:, HALO:HALO + width]]
+        features = window[:, HALO:HALO + width]
         # Reconstruct positions relative to the head in circle radii.
         delta = features[..., 5:13].reshape(len(rows), width, 4, 2)
         ends = delta[:, :, -1]
@@ -113,12 +123,20 @@ def slider_loss(net, x, y, groups):
         speed = average(error(vp, vq), mask)
         turns = average(error(vp.diff(dim=1), vq.diff(dim=1)), mask[:, 1:])
         travel = (distance(dp).log1p() - distance(dq).log1p()).abs()
-        progress = features[..., 33] * features[..., 31]
+        progress = features[..., SLIDER_START + 4] * features[..., SLIDER_START + 2]
         knots = ((progress - progress.round()).abs() < 1e-4) & mask[:, 3::4]
         endpoints = average(error(pred[:, :, -1], target[:, :, -1]), knots)
-        total = total + (position + .5 * speed + .25 * turns + .25 * travel + .5 * endpoints).sum()
-        count += len(rows)
-    return total / max(count, 1)
+
+        # Upweight fast tech sliders and compact buzz sliders.
+        ball_range_r = features[:, 0, CTX_START + 10]
+        slider_speed = features[:, 0, CTX_START + 11]
+        sw = (1.0
+              + 0.6 * ((slider_speed - 1.2) / 2.0).clamp(0.0, 2.0)
+              + ((ball_range_r > 0.0) & (ball_range_r <= 2.2)).float())
+        per_slider = position + .5 * speed + .25 * turns + .25 * travel + .5 * endpoints
+        total = total + (per_slider * sw).sum()
+        weight_sum = weight_sum + sw.sum()
+    return total / weight_sum.clamp_min(1.)
 
 
 def epoch(net, data, args, opt=None):
@@ -129,19 +147,17 @@ def epoch(net, data, args, opt=None):
         for x, y, w, v, notes in batches(data, opt is not None, args.batch_size):
             seen += int(torch.count_nonzero(w))
             groups = slider_groups(x, w, args.seq_len)
-            state = None
             for a in range(0, x.size(1), args.seq_len):
                 b = min(a + args.seq_len, x.size(1))
-                lo = max(0, a - 3)
-                # Convolve across truncation boundaries without replaying GRU history.
-                params, state = net(x[:, lo:b+3], state, a-lo, b-a)
-                state = state.detach()
                 weight = w[:, a:b].sum().item()
                 if not weight:
                     continue
+                lo = max(0, a - HALO)
+                hi = min(x.size(1), b + HALO)
+                params = net(x[:, lo:hi], start=a - lo, length=b - a)
                 value = loss(params, y[:, a:b], w[:, a:b], v[:, a:b], notes[:, a:b], x[:, a:b])
                 if a // args.seq_len in groups:
-                    value = value + .25 * slider_loss(net, x, y, groups[a // args.seq_len])
+                    value = value + .4 * slider_loss(net, x, y, groups[a // args.seq_len])
                 if opt:
                     opt.zero_grad()
                     value.backward()
@@ -160,6 +176,15 @@ def epoch(net, data, args, opt=None):
     return total / count
 
 
+def epoch_lr(base_lr: float, epoch_idx: int, total_epochs: int) -> float:
+    if total_epochs <= 1:
+        return base_lr
+    if epoch_idx == 0:
+        return base_lr * 0.5
+    progress = (epoch_idx - 1) / max(total_epochs - 2, 1)
+    return base_lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=Path, default=Path("data/dataset"),
@@ -168,10 +193,10 @@ if __name__ == "__main__":
     parser.add_argument("--validation", type=Path)
     parser.add_argument("--run-dir", "--out", type=Path)
     parser.add_argument("--run-name")
-    parser.add_argument("--seq-len", type=int, default=64)
+    parser.add_argument("--seq-len", type=int, default=128)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--lr", type=float, default=0.003)
+    parser.add_argument("--epochs", type=int, default=25)
+    parser.add_argument("--lr", type=float, default=0.002)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--grad-clip", type=float, default=1.)
     parser.add_argument("--num-threads", type=cpu_threads, default=16)
@@ -205,19 +230,24 @@ if __name__ == "__main__":
     print("Training in", out, flush=True)
     (out / "config.json").write_text(json.dumps(vars(args), default=str, indent=2))
     net = ResidualTrajectoryModel()
+    n_params = sum(p.numel() for p in net.parameters())
+    print(f"Model {ARCHITECTURE}: {n_params:,} parameters", flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     stale = 0
     best = float("inf")
     for i in range(args.epochs):
-        print(f"Epoch {i+1}/{args.epochs}", flush=True)
+        lr = epoch_lr(args.lr, i, args.epochs)
+        for group in opt.param_groups:
+            group["lr"] = lr
+        print(f"Epoch {i+1}/{args.epochs} (lr={lr:.6f})", flush=True)
         tr = epoch(net, train, args, opt)
         val = epoch(net, dev, args)
         print(i+1, tr, val, flush=True)
         checkpoint = dict(model=net.state_dict(), epoch=i+1, validation=val, sampling=sampling,
-                          train_meta=train.meta, dev_meta=dev.meta, seed=args.seed, architecture="cursor-slider-v1")
+                          train_meta=train.meta, dev_meta=dev.meta, seed=args.seed, architecture=ARCHITECTURE)
         torch.save(checkpoint, out / "last.pt")
         with (out / "metrics.jsonl").open("a") as log:
-            print(json.dumps(dict(epoch=i+1, train_loss=tr, validation_loss=val)), file=log)
+            print(json.dumps(dict(epoch=i+1, lr=lr, train_loss=tr, validation_loss=val)), file=log)
         if val < best:
             stale = 0
             best = val

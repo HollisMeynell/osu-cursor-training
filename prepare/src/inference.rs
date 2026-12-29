@@ -1,9 +1,12 @@
-//! Offline temporal convolution + GRU. Tensor order matches trainer/export.py.
+//! Offline multi-scale dilated Conv1d + Bidirectional GRU. Tensor order matches trainer/export.py.
 use crate::trajectory::{Labels, Step};
 
-const H: usize = 64;
-const F: usize = 45;
-const K: usize = 7;
+const RAW_DIM: usize = 63;
+const F: usize = 65;
+const H: usize = 128;
+const K: usize = 5;
+const SLIDER_IN: usize = 24;
+const SLIDER_OUT: usize = 24;
 const OUT: usize = 16;
 
 struct Linear {
@@ -21,19 +24,43 @@ impl Linear {
     }
 }
 
+struct GruCell {
+    input: Linear,
+    recurrent: Linear,
+}
+
+impl GruCell {
+    fn step(&self, x: &[f32], hidden: &mut [f32]) {
+        let gi = self.input.apply(x);
+        let gh = self.recurrent.apply(hidden);
+        let h = hidden.len();
+        let gate = |i: usize| 1.0 / (1.0 + (-(gi[i] + gh[i])).exp());
+        for (i, prev) in hidden.iter_mut().enumerate() {
+            let z = gate(h + i);
+            let n = (gi[2 * h + i] + gate(i) * gh[2 * h + i]).tanh();
+            *prev = (1. - z) * n + z * *prev;
+        }
+    }
+}
+
 pub struct Model {
     pub step_ms: f64,
     pub temperature: f32,
     pub landing_strength: f32,
     pub noise_ms: f32,
-    context: Linear,
-    input: Linear,
-    recurrent: Linear,
+    slider_encoder: Linear,
+    conv_in: Linear,
+    conv_mid: Linear,
+    conv_far: Linear,
+    gru_fwd: GruCell,
+    gru_bwd: GruCell,
     head: Linear,
     landing: Linear,
-    slider_encoder: Linear,
-    hidden: Vec<f32>,
     seed: u32,
+}
+
+fn silu(v: f32) -> f32 {
+    v / (1. + (-v).exp())
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -47,7 +74,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn geometry(raw: &[[f32; 51]], encoder: &Linear) -> Vec<[f32; F]> {
+fn geometry(raw: &[[f32; RAW_DIM]], encoder: &Linear) -> Vec<Vec<f32>> {
     let mut prev = [0.; 2];
     raw.iter()
         .enumerate()
@@ -55,7 +82,7 @@ fn geometry(raw: &[[f32; 51]], encoder: &Linear) -> Vec<[f32; F]> {
             if i == 0 {
                 prev = [x[3], x[4]];
             }
-            let mut row = [0.; F];
+            let mut row = vec![0.; F];
             row[..5].copy_from_slice(&[
                 x[0] / 64.,
                 x[1] / 32.,
@@ -70,9 +97,12 @@ fn geometry(raw: &[[f32; 51]], encoder: &Linear) -> Vec<[f32; F]> {
                 }
                 row[13 + j * 4..17 + j * 4].copy_from_slice(&x[base + 2..base + 6]);
             }
+            // Context features (12 floats) at [29..41]
+            row[29..41].copy_from_slice(&x[51..63]);
+            // Encoded slider features (24 floats) at [41..65], gated by is_slider (x[27])
             if x[27] != 0. {
-                for (dst, v) in row[29..].iter_mut().zip(encoder.apply(&x[27..])) {
-                    *dst = x[27] * v / (1. + (-v).exp());
+                for (dst, v) in row[41..65].iter_mut().zip(encoder.apply(&x[27..51])) {
+                    *dst = x[27] * silu(v);
                 }
             }
             prev = [x[21], x[22]];
@@ -81,11 +111,40 @@ fn geometry(raw: &[[f32; 51]], encoder: &Linear) -> Vec<[f32; F]> {
         .collect()
 }
 
+fn conv1d_dilated(seq: &[Vec<f32>], layer: &Linear, in_ch: usize, dilation: usize) -> Vec<Vec<f32>> {
+    let pad = (K / 2) * dilation;
+    let mut window = vec![0f32; in_ch * K];
+    (0..seq.len())
+        .map(|t| {
+            window.fill(0.);
+            for tap in 0..K {
+                if let Some(idx) = (t + tap * dilation).checked_sub(pad)
+                    && let Some(row) = seq.get(idx)
+                {
+                    for (c, v) in row.iter().enumerate() {
+                        window[c * K + tap] = *v;
+                    }
+                }
+            }
+            let mut out = layer.apply(&window);
+            for v in &mut out {
+                *v = silu(*v);
+            }
+            out
+        })
+        .collect()
+}
+
 impl Model {
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
-        const COUNT: usize = H * (F * K + 1) + 6 * H * (H + 1) + (OUT + 5) * (H + 1) + 16 * 25;
-        if data.len() != 16 + 4 * COUNT || &data[..8] != b"OSUCM004" {
-            return Err("expected continuous cursor model, run just train-all first");
+        const COUNT: usize = SLIDER_OUT * (SLIDER_IN + 1)
+            + H * (F * K + 1)
+            + H * (H * K + 1)
+            + H * (H * K + 1)
+            + 2 * 6 * H * (H + 1)
+            + (OUT + 5) * (2 * H + 1);
+        if data.len() != 16 + 4 * COUNT || &data[..8] != b"OSUCM005" {
+            return Err("expected cursor-bi-v2 model (OSUCM005), run just train-all first");
         }
         let ms = u32::from_le_bytes(data[8..12].try_into().unwrap());
         let payload = &data[16..];
@@ -103,72 +162,97 @@ impl Model {
             return Err("non-finite weights");
         }
         let mut take = |n| floats.by_ref().take(n).collect::<Vec<_>>();
-        let context = Linear {
+        let slider_encoder = Linear {
+            weights: take(SLIDER_OUT * SLIDER_IN),
+            bias: take(SLIDER_OUT),
+        };
+        let conv_in = Linear {
             weights: take(H * F * K),
             bias: take(H),
         };
-        let wi = take(3 * H * H);
-        let wh = take(3 * H * H);
+        let conv_mid = Linear {
+            weights: take(H * H * K),
+            bias: take(H),
+        };
+        let conv_far = Linear {
+            weights: take(H * H * K),
+            bias: take(H),
+        };
+        let mut take_gru = || {
+            let wi = take(3 * H * H);
+            let wh = take(3 * H * H);
+            let bi = take(3 * H);
+            let bh = take(3 * H);
+            GruCell {
+                input: Linear { weights: wi, bias: bi },
+                recurrent: Linear { weights: wh, bias: bh },
+            }
+        };
+        let gru_fwd = take_gru();
+        let gru_bwd = take_gru();
+        let head = Linear {
+            weights: take(OUT * 2 * H),
+            bias: take(OUT),
+        };
+        let landing = Linear {
+            weights: take(5 * 2 * H),
+            bias: take(5),
+        };
         Ok(Self {
             step_ms: ms.into(),
-            temperature: 0.,
+            temperature: 0.15,
             landing_strength: 0.5,
-            noise_ms: 100.,
-            context,
-            input: Linear {
-                weights: wi,
-                bias: take(3 * H),
-            },
-            recurrent: Linear {
-                weights: wh,
-                bias: take(3 * H),
-            },
-            head: Linear {
-                weights: take(OUT * H),
-                bias: take(OUT),
-            },
-            landing: Linear {
-                weights: take(5 * H),
-                bias: take(5),
-            },
-            slider_encoder: Linear {
-                weights: take(16 * 24),
-                bias: take(16),
-            },
-            hidden: vec![0.; H],
+            noise_ms: 80.,
+            slider_encoder,
+            conv_in,
+            conv_mid,
+            conv_far,
+            gru_fwd,
+            gru_bwd,
+            head,
+            landing,
             seed: 42,
         })
     }
 
-    fn forward(&mut self, raw: &[[f32; 51]]) -> Vec<Vec<f32>> {
-        self.hidden.fill(0.);
+    fn forward(&mut self, raw: &[[f32; RAW_DIM]]) -> Vec<Vec<f32>> {
         let features = geometry(raw, &self.slider_encoder);
-        (0..raw.len())
+        let h1 = conv1d_dilated(&features, &self.conv_in, F, 1);
+        let mut h2 = conv1d_dilated(&h1, &self.conv_mid, H, 2);
+        for (dst, src) in h2.iter_mut().zip(&h1) {
+            for (a, b) in dst.iter_mut().zip(src) {
+                *a += *b;
+            }
+        }
+        let mut h3 = conv1d_dilated(&h2, &self.conv_far, H, 4);
+        for (dst, src) in h3.iter_mut().zip(&h2) {
+            for (a, b) in dst.iter_mut().zip(src) {
+                *a += *b;
+            }
+        }
+
+        let t_len = h3.len();
+        let mut fwd_states = Vec::with_capacity(t_len);
+        let mut hf = vec![0f32; H];
+        for row in &h3 {
+            self.gru_fwd.step(row, &mut hf);
+            fwd_states.push(hf.clone());
+        }
+
+        let mut bwd_states = vec![Vec::new(); t_len];
+        let mut hb = vec![0f32; H];
+        for t in (0..t_len).rev() {
+            self.gru_bwd.step(&h3[t], &mut hb);
+            bwd_states[t] = hb.clone();
+        }
+
+        let mut cat = vec![0f32; 2 * H];
+        (0..t_len)
             .map(|t| {
-                // PyTorch Conv1d is cross-correlation with [out, channel, tap] weights.
-                let mut window = [0.; F * K];
-                for tap in 0..K {
-                    if let Some(row) = (t + tap).checked_sub(K / 2).and_then(|i| features.get(i)) {
-                        for (c, v) in row.iter().enumerate() {
-                            window[c * K + tap] = *v;
-                        }
-                    }
-                }
-                let mut x = self.context.apply(&window);
-                for v in &mut x {
-                    *v /= 1. + (-*v).exp();
-                }
-                let gi = self.input.apply(&x);
-                let gh = self.recurrent.apply(&self.hidden);
-                let h = self.hidden.len();
-                let gate = |i: usize| 1.0 / (1.0 + (-(gi[i] + gh[i])).exp());
-                for (i, prev) in self.hidden.iter_mut().enumerate() {
-                    let z = gate(h + i);
-                    let n = (gi[2 * h + i] + gate(i) * gh[2 * h + i]).tanh();
-                    *prev = (1. - z) * n + z * *prev;
-                }
-                let mut output = self.head.apply(&self.hidden);
-                output.extend(self.landing.apply(&self.hidden));
+                cat[..H].copy_from_slice(&fwd_states[t]);
+                cat[H..].copy_from_slice(&bwd_states[t]);
+                let mut output = self.head.apply(&cat);
+                output.extend(self.landing.apply(&cat));
                 output
             })
             .collect()
@@ -185,18 +269,19 @@ impl Model {
         let raw: Vec<_> = steps
             .iter()
             .map(|s| {
-                let mut x = [0f32; 51];
-                x[27..].copy_from_slice(&s.slider);
+                let mut x = [0f32; RAW_DIM];
                 x[..3].copy_from_slice(&[
                     (s.points[3].time - s.start) as f32,
                     radius as f32,
                     preempt as f32,
                 ]);
-                for (chunk, p) in x[3..].chunks_exact_mut(6).zip(&s.points) {
-                    for (pair, v) in chunk.chunks_exact_mut(2).zip([p.q, p.incoming, p.outgoing]) {
-                        pair.copy_from_slice(&[v.x as f32, v.y as f32]);
+                for (chunk, p) in x[3..27].as_chunks_mut::<6>().0.iter_mut().zip(&s.points) {
+                    for (pair, v) in chunk.as_chunks_mut::<2>().0.iter_mut().zip([p.q, p.incoming, p.outgoing]) {
+                        *pair = [v.x as f32, v.y as f32];
                     }
                 }
+                x[27..51].copy_from_slice(&s.slider);
+                x[51..63].copy_from_slice(&s.context);
                 x
             })
             .collect();
@@ -205,8 +290,10 @@ impl Model {
         // Apply optional drift before anchoring so it cannot move a sampled landing.
         if self.temperature > 0. {
             for (i, y) in outputs.iter_mut().enumerate() {
-                for (j, p) in y[..OUT].chunks_exact_mut(4).enumerate() {
-                    let r = if i == 0 && j == 0 { 0. } else {
+                for (j, p) in y[..OUT].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let r = if i == 0 && j == 0 {
+                        0.
+                    } else {
                         (-raw[i][0] / 4. / self.noise_ms).exp()
                     };
                     let mag = (-2. * self.uniform().ln()).sqrt();
@@ -237,15 +324,18 @@ impl Model {
                 let angle = std::f64::consts::TAU * self.uniform();
                 let x = mag * angle.cos() as f32;
                 let noise = [x, corr * x + (1. - corr * corr).sqrt() * mag * angle.sin() as f32];
-                anchors.push((t, std::array::from_fn(|d| {
-                    let v = head[d + 2];
-                    let scale = v.max(0.) + (-v.abs()).exp().ln_1p() + 0.01;
-                    head[d] + self.landing_strength * scale * noise[d] - outputs[k][4 * j + d]
-                })));
+                anchors.push((
+                    t,
+                    std::array::from_fn(|d| {
+                        let v = head[d + 2];
+                        let scale = v.max(0.) + (-v.abs()).exp().ln_1p() + 0.01;
+                        head[d] + self.landing_strength * scale * noise[d] - outputs[k][4 * j + d]
+                    }),
+                ));
             }
         }
         let mut a = 0;
-        let mut labels: Vec<Labels> = outputs
+        outputs
             .into_iter()
             .enumerate()
             .map(|(i, y)| {
@@ -267,47 +357,7 @@ impl Model {
                     pos
                 })
             })
-            .collect();
-        smooth_jumps(&mut labels, &raw, steps, notes);
-        labels
-    }
-}
-
-// Match trainer/model.py: interpolate in playfield space on the actual time grid.
-fn smooth_jumps(labels: &mut [Labels], raw: &[[f32; 51]], steps: &[Step], notes: &[f64]) {
-    let points = labels.as_flattened_mut();
-    let mut next = points.to_vec();
-    let mut updates = Vec::new();
-    for i in 1..points.len().saturating_sub(1) {
-        let row = &raw[i / 4];
-        let t = steps[i / 4].points[i % 4].time;
-        let n = notes.partition_point(|&head| head < t - 0.01);
-        if row[27] > 0. || notes.get(n).is_some_and(|&head| head <= t + 0.01) {
-            continue;
-        }
-        let left = row[0] / 4.;
-        let right = raw[(i + 1) / 4][0] / 4.;
-        if left <= 0. || right <= 0. {
-            continue;
-        }
-        let u = left / (left + right);
-        let weight = (64. / (left * right).max(1.)).min(0.5);
-        // Convert the reference's deviation from the line into radius units.
-        let q = |k: usize, d: usize| raw[k / 4][3 + 6 * (k % 4) + d];
-        let correction: [f32; 2] = std::array::from_fn(|d| {
-            (q(i - 1, d) + u * (q(i + 1, d) - q(i - 1, d)) - q(i, d)) / row[1]
-        });
-        updates.push((i, u, weight, correction));
-    }
-    for _ in 0..6 {
-        for &(i, u, weight, correction) in &updates {
-            for (d, offset) in correction.into_iter().enumerate() {
-                let a = points[i - 1][d];
-                let line = a + u * (points[i + 1][d] - a) + offset;
-                next[i][d] = points[i][d] + weight * (line - points[i][d]);
-            }
-        }
-        points.copy_from_slice(&next);
+            .collect()
     }
 }
 
@@ -317,7 +367,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_model() {
-        assert!(Model::from_bytes(b"OSUCM001").is_err());
+        assert!(Model::from_bytes(b"OSUCM004").is_err());
         assert_eq!(crc32(b"123456789"), 0xcbf43926);
     }
 
@@ -328,8 +378,11 @@ mod tests {
         let mut model = Model::from_bytes(&std::fs::read(dir.join("model.bin")).unwrap()).unwrap();
         let refs: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("reference_io.json")).unwrap()).unwrap();
-        let raw: Vec<[f32; 51]> = serde_json::from_value::<Vec<Vec<f32>>>(refs["inputs"].clone())
-            .unwrap().into_iter().map(|row| row.try_into().unwrap()).collect();
+        let raw: Vec<[f32; RAW_DIM]> = serde_json::from_value::<Vec<Vec<f32>>>(refs["inputs"].clone())
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_into().unwrap())
+            .collect();
         let expected: Vec<Vec<f32>> = serde_json::from_value(refs["outputs"].clone()).unwrap();
         let actual = model.forward(&raw);
         assert!(!actual.is_empty());
@@ -337,7 +390,7 @@ mod tests {
         for (a, b) in actual.iter().zip(expected) {
             assert_eq!(a.len(), b.len());
             for (x, y) in a.iter().zip(b) {
-                assert!((x - y).abs() < 1e-4);
+                assert!((x - y).abs() < 1e-4, "mismatch: {x} vs {y}");
             }
         }
     }

@@ -8,23 +8,31 @@ import zlib
 
 import torch
 
-
-from model import geometry, load_best, sampling_args, sampling_options
+from model import RAW_DIM, geometry, load_best, sampling_args, sampling_options
 
 
 @torch.no_grad()
 def export(run_dir, out, args=None):
     net, ck = load_best(run_dir)
     sampling = sampling_options(args, ck)
-    names = ("context.weight", "context.bias", "gru.weight_ih_l0", "gru.weight_hh_l0",
-             "gru.bias_ih_l0", "gru.bias_hh_l0", "head.weight", "head.bias",
-             "landing.weight", "landing.bias", "slider_encoder.weight", "slider_encoder.bias")
+    names = (
+        "slider_encoder.weight", "slider_encoder.bias",
+        "conv_in.weight", "conv_in.bias",
+        "conv_mid.weight", "conv_mid.bias",
+        "conv_far.weight", "conv_far.bias",
+        "gru.weight_ih_l0", "gru.weight_hh_l0",
+        "gru.bias_ih_l0", "gru.bias_hh_l0",
+        "gru.weight_ih_l0_reverse", "gru.weight_hh_l0_reverse",
+        "gru.bias_ih_l0_reverse", "gru.bias_hh_l0_reverse",
+        "head.weight", "head.bias",
+        "landing.weight", "landing.bias",
+    )
     state = net.state_dict()
     if set(names) != set(state) or not all(torch.isfinite(x).all() for x in state.values()):
         raise ValueError("unexpected or non-finite model parameters")
     payload = b"".join(state[k].numpy().astype("<f4").tobytes() for k in names)
     step = ck["train_meta"]["step_ms"]
-    binary = struct.pack("<8sII", b"OSUCM004", step, zlib.crc32(payload)) + payload
+    binary = struct.pack("<8sII", b"OSUCM005", step, zlib.crc32(payload)) + payload
     out.mkdir(parents=True, exist_ok=True)
     (out / "model.bin").write_bytes(binary)
 
@@ -35,9 +43,9 @@ def export(run_dir, out, args=None):
           step_ms=step, sha256=hashlib.sha256(binary).hexdigest(),
           tensors={k: list(state[k].shape) for k in names}))
     write("feature_stats.json", dict(time_divisors=[64, 32, 1000], center=[256, 192],
-          position_divisor=192, displacement_divisor="circle_radius"))
+          position_divisor=192, displacement_divisor="circle_radius", raw_dim=RAW_DIM))
     # Synthetic map-only inputs keep export independent of player data.
-    x = torch.randn(1, 13, 51, generator=torch.Generator().manual_seed(42))
+    x = torch.randn(1, 21, RAW_DIM, generator=torch.Generator().manual_seed(42))
     x[..., :3] = torch.tensor([step, 32, 900])
     x[..., 3:27:6] = 256 + 60 * x[..., 3:27:6]
     x[..., 4:27:6] = 192 + 60 * x[..., 4:27:6]

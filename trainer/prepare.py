@@ -47,7 +47,7 @@ def main():
     parser.add_argument("--files-dir", type=Path)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--threads", type=int, default=16)
-    parser.add_argument("--step", type=int, choices=(32, 64), default=64)
+    parser.add_argument("--step", type=int, choices=(32, 64), default=32)
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")

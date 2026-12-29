@@ -212,7 +212,7 @@ impl Timeline {
 type WebSegment = (i32, i32, [[f64; 2]; 16]);
 
 fn generate(g: &Geometry, model: &mut Model) -> Result<(Timeline, Vec<WebSegment>), String> {
-    let clock = trajectory::timeline(&g.objects, &g.breaks, g.preempt_real_ms, model.step_ms);
+    let clock = trajectory::timeline(&g.objects, &g.breaks, g.preempt_real_ms, g.circle_radius, model.step_ms);
     let steps = &clock.steps;
     let objects: Vec<_> = g.objects.iter().map(|o| {
         let tail = (o.kind != AlignedObjectKind::Circle)

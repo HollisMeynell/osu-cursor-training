@@ -28,7 +28,8 @@ class DatasetV2:
         self.root = root = Path(root)
         frozen = Path(frozen) if frozen else root.parent / "frozen"
         meta = self.meta = json.loads((root / "meta.json").read_bytes())
-        require(meta["schema"] == "cursor-v2.2" and meta["stride"] == 244, "Slider features missing. Run just prepare.")
+        require(meta["schema"] == "cursor-v2.3" and meta["stride"] == 292,
+                "Context/tech features missing. Run just prepare.")
         for name in ("steps.bin", "events.jsonl", "sequences.jsonl", "rejected.jsonl"):
             require(digest(root / name) == meta["sha256"][name], f"hash mismatch {name}")
         summary = json.loads((frozen / "summary.json").read_bytes())
@@ -55,8 +56,8 @@ class DatasetV2:
         require(len(allowed) == meta["scores"] and all(scores[s][0] == split for s in ids),
                 "invalid partition size or membership")
         n = meta["rows"]
-        require(n > 0 and (root / "steps.bin").stat().st_size == n * 244, "invalid file size")
-        self.rows = np.memmap(root / "steps.bin", dtype="<f4", mode="r", shape=(n, 61))
+        require(n > 0 and (root / "steps.bin").stat().st_size == n * 292, "invalid file size")
+        self.rows = np.memmap(root / "steps.bin", dtype="<f4", mode="r", shape=(n, 73))
         self.sequences = list(lines(root / "sequences.jsonl"))
         cursor = positions = velocities = 0
         for seq in self.sequences:
