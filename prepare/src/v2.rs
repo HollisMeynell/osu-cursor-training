@@ -330,7 +330,7 @@ pub fn run(args: Args) -> ResultV<()> {
             serde_json::to_vec_pretty(&table)?,
         )?;
     }
-    let meta = json!({"schema":"cursor-v2.3","split":split,"scores":jobs.len(),"manifest":manifest.manifest_sha256,"frozen":summary["sha256"],"sha256":hashes,"step_ms":args.step,"stride":292,"rows":rows,"positions":valid,"velocities":speed,"events":count,"arrivals":arrivals,"presses":presses,"thresholds":{"gap_ms":64,"sparse_ms":32,"window_ms":50,"pullback_r":0.1,"still_r":0.5,"departure_ms":24}});
+    let meta = json!({"schema":"cursor-v2.4","split":split,"scores":jobs.len(),"manifest":manifest.manifest_sha256,"frozen":summary["sha256"],"sha256":hashes,"step_ms":args.step,"stride":292,"rows":rows,"positions":valid,"velocities":speed,"events":count,"arrivals":arrivals,"presses":presses,"thresholds":{"gap_ms":64,"sparse_ms":32,"window_ms":50,"pullback_r":0.1,"still_r":0.5,"departure_ms":24}});
     let mut meta = meta;
     if args.full {
         meta["full"] = json!(true);

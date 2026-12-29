@@ -28,8 +28,8 @@ class DatasetV2:
         self.root = root = Path(root)
         frozen = Path(frozen) if frozen else root.parent / "frozen"
         meta = self.meta = json.loads((root / "meta.json").read_bytes())
-        require(meta["schema"] == "cursor-v2.3" and meta["stride"] == 292,
-                "Context/tech features missing. Run just prepare.")
+        require(meta["schema"] == "cursor-v2.4" and meta["stride"] == 292,
+                "Non-uniform jump reference / context features missing. Run just prepare.")
         for name in ("steps.bin", "events.jsonl", "sequences.jsonl", "rejected.jsonl"):
             require(digest(root / name) == meta["sha256"][name], f"hash mismatch {name}")
         summary = json.loads((frozen / "summary.json").read_bytes())

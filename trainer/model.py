@@ -7,8 +7,10 @@ import torch.nn.functional as F
 RAW_DIM = 63
 CTX_START = 29
 SLIDER_START = 41
-HALO = 16
-ARCHITECTURE = "cursor-bi-v2"
+HALO = 32
+NUM_MODES = 3
+HEAD_DIM = NUM_MODES * 8 + 8 + NUM_MODES  # 24 means + 4 scales + 4 rhos + 3 mode logits = 35
+ARCHITECTURE = "cursor-bi-v3"
 
 
 def sampling_args(parser):
@@ -46,13 +48,14 @@ def geometry(x):
 class ResidualTrajectoryModel(nn.Module):
     def __init__(self):
         super().__init__()
-        # Multi-scale dilated lookahead + bidirectional GRU (~410K params, CPU-friendly).
+        # Multi-scale dilated lookahead (d=1,3,9 -> +/-26 steps, zero gridding holes)
+        # + bidirectional GRU (~415K params, CPU-friendly).
         self.slider_encoder = nn.Linear(24, 24)
-        self.conv_in = nn.Conv1d(65, 128, 5, padding=2)
-        self.conv_mid = nn.Conv1d(128, 128, 5, padding=4, dilation=2)
-        self.conv_far = nn.Conv1d(128, 128, 5, padding=8, dilation=4)
+        self.conv_in = nn.Conv1d(65, 128, 5, padding=2, dilation=1)
+        self.conv_mid = nn.Conv1d(128, 128, 5, padding=6, dilation=3)
+        self.conv_far = nn.Conv1d(128, 128, 5, padding=18, dilation=9)
         self.gru = nn.GRU(128, 128, batch_first=True, bidirectional=True)
-        self.head = nn.Linear(256, 16)
+        self.head = nn.Linear(256, HEAD_DIM)
         self.landing = nn.Linear(256, 5)  # mean XY, marginal scales XY, correlation
 
     def encode_context(self, features):
@@ -64,24 +67,52 @@ class ResidualTrajectoryModel(nn.Module):
         h3 = h2 + F.silu(self.conv_far(h2))
         return h3.transpose(1, 2)
 
-    def forward(self, features, start=0, length=None):
+    def forward(self, features, start=0, length=None, *, mean_only=False):
         x = self.encode_context(features)
         h, _ = self.gru(x)
         if length is not None:
             h = h[:, start:start + length]
-        out = self.head(h).reshape(h.size(0), -1, 4, 4)
-        # Marginal spread and persistence of standardized signed residuals.
-        return (out[..., :2], F.softplus(out[..., 2:3]) + 0.01,
-                torch.sigmoid(out[..., 3:4]) * 0.999, self.landing(h))
+        out = self.head(h)
+        b, t = h.shape[:2]
+        means = out[..., :NUM_MODES * 8].reshape(b, t, NUM_MODES, 4, 2)
+        mode_logits = out[..., NUM_MODES * 8 + 8:]
+        if mean_only:
+            probs = F.softmax(mode_logits, dim=-1)
+            return (probs[..., None, None] * means).sum(dim=2)
+        scale = F.softplus(out[..., NUM_MODES * 8:NUM_MODES * 8 + 4]).unsqueeze(-1) + 0.01
+        rho = torch.sigmoid(out[..., NUM_MODES * 8 + 4:NUM_MODES * 8 + 8]).unsqueeze(-1) * 0.999
+        return means, scale, rho, mode_logits, self.landing(h)
 
     @torch.no_grad()
     def generate(self, features, seed=None, *, temperature=0.15, noise_ms=80.0,
                  landing_strength=0.5, note_indices=None):
-        mean, scale, _, landing = self(geometry(features))
+        means, scale, _, mode_logits, landing = self(geometry(features))
+        b_size, t_len = means.shape[:2]
+        rng = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
+        # Select one consistent trajectory mode per note-to-note segment to prevent
+        # unimodal averaging and mid-jump mode-switching jitter.
+        chosen = torch.empty((b_size, t_len, 4, 2), device=means.device, dtype=means.dtype)
+        for b in range(b_size):
+            bounds = [0]
+            if note_indices is not None:
+                step_bounds = sorted({int(i) // 4 + 1 for i in note_indices[b] if 0 <= int(i) // 4 + 1 < t_len})
+                bounds.extend(step_bounds)
+            bounds.append(t_len)
+            for seg_a, seg_b in zip(bounds[:-1], bounds[1:]):
+                if seg_a >= seg_b:
+                    continue
+                seg_logits = mode_logits[b, seg_a:seg_b].mean(dim=0)
+                if temperature == 0:
+                    k = int(seg_logits.argmax().item())
+                else:
+                    probs = F.softmax(seg_logits, dim=-1)
+                    k = int(torch.multinomial(probs, 1, generator=rng).item())
+                chosen[b, seg_a:seg_b] = means[b, seg_a:seg_b, k]
+        mean = chosen
+
         if temperature == 0:
             residual = mean
         else:
-            rng = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
             # Four equally spaced points per variable-duration step.
             dt = features[..., :1] / mean.size(2)
             rho = torch.exp(-dt / noise_ms).unsqueeze(2).expand_as(scale)
@@ -94,7 +125,7 @@ class ResidualTrajectoryModel(nn.Module):
                 samples.append(z)
             residual = mean + temperature * scale * torch.stack(samples, 1).reshape_as(mean)
         if landing_strength and note_indices is not None:
-            rng = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
+            rng_l = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
             offsets = torch.zeros_like(mean).flatten(1, 2)
             for b, indices in enumerate(note_indices):
                 idx = torch.as_tensor(indices, device=features.device, dtype=torch.long).unique(sorted=True)
@@ -102,7 +133,7 @@ class ResidualTrajectoryModel(nn.Module):
                     continue
                 times = (features[b, :, 0].double() / 4).repeat_interleave(4).cumsum(0)
                 knots = F.pad(times[idx], (1, 0))
-                draws = torch.randn((idx.numel(), 2), generator=rng, device=mean.device, dtype=mean.dtype)
+                draws = torch.randn((idx.numel(), 2), generator=rng_l, device=mean.device, dtype=mean.dtype)
                 mu, std, corr = landing_params(landing[b, idx // 4])
                 dx, dy = draws.unbind(-1)
                 noise = torch.stack((dx, corr * dx + (1 - corr.square()).sqrt() * dy), -1)
@@ -123,9 +154,12 @@ def landing_params(raw):
 
 
 def scene_weights(features):
-    """Upweight high-speed sliders, compact buzz sliders, sharp tech turns, and fast jumps."""
+    """Upweight high-speed sliders, compact buzz sliders, sharp tech turns, fast jumps, and slow jumps."""
     ctx = features[..., CTX_START:SLIDER_START]
     is_slider = features[..., SLIDER_START] > 0
+    time_since = ctx[..., 4]
+    time_to = ctx[..., 5]
+    jump_dist_r = ctx[..., 7]
     jump_speed = ctx[..., 8]
     turn_cos = ctx[..., 9]
     ball_range_r = ctx[..., 10]
@@ -136,53 +170,75 @@ def scene_weights(features):
     compact = is_slider & (ball_range_r > 0.0) & (ball_range_r <= 2.2)
     boost = boost + compact.float() * 1.0
     boost = boost + (~is_slider).float() * 0.5 * ((jump_speed - 1.5) / 2.0).clamp(0.0, 1.5)
+    # Upweight medium/slow non-trivial jumps (>250ms, >1.2R) to preserve pause-flick-pause rhythm.
+    jump_dt_500 = time_since + time_to
+    slow_jump = (~is_slider) & (jump_dist_r > 1.2) & (jump_dt_500 > 0.5)
+    boost = boost + slow_jump.float() * 0.8 * ((jump_dt_500 - 0.5) / 0.5).clamp(0.0, 1.5)
     boost = boost + 0.4 * (-turn_cos).clamp(0.0, 1.0)
     return boost
 
 
-def loss(params, y, w, velocity, notes, features):
-    mean, scale, rho, landing = params
-    eff_w = w * scene_weights(features)
-    z = (y - mean) / scale
-    previous = F.pad(z.flatten(1, 2)[:, :-1], (0, 0, 1, 0)).reshape_as(z)
+def loss(params, y, w, velocity, notes, features, *, eff_w=None):
+    means, scale, rho, mode_logits, landing = params
+    if eff_w is None:
+        eff_w = w * scene_weights(features)
+    # Compute per-mode Student-t conditional & marginal NLL: [B, T, K, 4, 2]
+    z = (y.unsqueeze(2) - means) / scale.unsqueeze(2)
+    z_flat = z.transpose(1, 2).flatten(2, 3)  # [B, K, T*4, 2]
+    prev_flat = F.pad(z_flat[:, :, :-1], (0, 0, 1, 0))
+    previous = prev_flat.reshape(z.size(0), NUM_MODES, z.size(1), 4, 2).transpose(1, 2)
     valid = velocity.clone()
     valid[:, 0] = False
     r = rho.clone()
     r[:, :, 0] = rho[:, :, 0] * valid.unsqueeze(-1)
-    sigma = (1 - r.square()).sqrt()
-    # Robust conditional likelihood limits influence of rare large misses.
-    innovation = (z - r * previous) / sigma
-    nll = (scale * sigma).log() + 3 * torch.log1p(innovation.square() / 5)
-    # Fit the marginal distribution too.
-    marginal = scale.log() + 3 * torch.log1p(z.square() / 5)
-    position = F.smooth_l1_loss(mean, y, reduction="none", beta=0.4)
-    trajectory = ((nll + marginal + position).mean((2, 3)) * eff_w).sum() / eff_w.sum().clamp_min(1)
+    r_k = r.unsqueeze(2)
+    sigma_k = (1 - r_k.square()).sqrt()
+    innovation = (z - r_k * previous) / sigma_k
+    nll_k = (scale.unsqueeze(2) * sigma_k).log() + 3 * torch.log1p(innovation.square() / 5)
+    marginal_k = scale.unsqueeze(2).log() + 3 * torch.log1p(z.square() / 5)
+    step_nll_k = (nll_k + marginal_k).mean((-2, -1))  # [B, T, K]
 
-    # Jump kinematics: match full cursor velocity, speed magnitude (S-curve: slow ends,
-    # fast middle), and acceleration/deceleration rather than pulling toward constant speed.
+    log_pi = F.log_softmax(mode_logits, dim=-1)
+    mix_nll = -torch.logsumexp(log_pi - step_nll_k, dim=-1)  # [B, T]
+    # Posterior mode responsibilities: pull only the responsible mode to avoid mean collapse.
+    resp = F.softmax((log_pi - step_nll_k).detach(), dim=-1)  # [B, T, K]
+    pos_k = F.smooth_l1_loss(means, y.unsqueeze(2).expand_as(means), reduction="none", beta=0.4).mean((-2, -1))
+    position = (resp * pos_k).sum(-1)
+    trajectory = ((mix_nll + position) * eff_w).sum() / eff_w.sum().clamp_min(1)
+    # Encourage temporal consistency of mode selection within segments.
+    if mode_logits.size(1) > 1:
+        mode_smooth = (mode_logits[:, 1:] - mode_logits[:, :-1]).square().mean(-1)
+        smooth_w = eff_w[:, 1:] * valid[:, 1:].float()
+        trajectory = trajectory + 0.05 * (mode_smooth * smooth_w).sum() / smooth_w.sum().clamp_min(1)
+
+    # Jump kinematics evaluated on the posterior-responsible mode trajectory.
     delta_q = features[..., 5:13].reshape(y.size(0), y.size(1), 4, 2)
     ref_step = torch.cat((delta_q[:, :, :1], delta_q.diff(dim=2)), dim=2).flatten(1, 2)[:, 1:]
-    dp_pred = ref_step + mean.flatten(1, 2).diff(dim=1)
-    dp_true = ref_step + y.flatten(1, 2).diff(dim=1)
     dt = (features[..., 0] * 16).repeat_interleave(4, 1)[:, 1:]
     rate = (8 / dt.clamp_min(2)).unsqueeze(-1)
-    vp, vq = dp_pred * rate, dp_true * rate
+    dp_true = ref_step + y.flatten(1, 2).diff(dim=1)
+    vq = dp_true * rate
 
     jump = (features[..., SLIDER_START] == 0) & (w > 0)
     links = valid[:, 1:] & jump[:, :-1] & jump[:, 1:]
     v_weights = (eff_w * jump).repeat_interleave(4, 1)[:, 1:]
     v_weights[:, 3::4] *= links
     v_denom = v_weights.sum().clamp_min(1)
-
-    vel_err = F.smooth_l1_loss(vp, vq, beta=0.25, reduction="none").mean(-1)
-    spd_err = F.smooth_l1_loss(vp.norm(dim=-1), vq.norm(dim=-1), beta=0.2, reduction="none")
-    trajectory = trajectory + 0.35 * (vel_err * v_weights).sum() / v_denom
-    trajectory = trajectory + 0.35 * (spd_err * v_weights).sum() / v_denom
-
-    # Second-order acceleration match preserves jump departure burst and landing braking.
     a_weights = v_weights[:, 1:] * (v_weights[:, :-1] > 0)
-    acc_err = F.smooth_l1_loss(vp.diff(dim=1), vq.diff(dim=1), beta=0.25, reduction="none").mean(-1)
-    trajectory = trajectory + 0.2 * (acc_err * a_weights).sum() / a_weights.sum().clamp_min(1)
+    a_denom = a_weights.sum().clamp_min(1)
+
+    resp_sub = resp.repeat_interleave(4, 1)[:, 1:]  # [B, T*4-1, K]
+    vel_loss = means.new_zeros(())
+    spd_loss = means.new_zeros(())
+    acc_loss = means.new_zeros(())
+    for k in range(NUM_MODES):
+        dp_pred = ref_step + means[:, :, k].flatten(1, 2).diff(dim=1)
+        vp = dp_pred * rate
+        rk = resp_sub[..., k]
+        vel_loss = vel_loss + (F.smooth_l1_loss(vp, vq, beta=0.25, reduction="none").mean(-1) * rk * v_weights).sum()
+        spd_loss = spd_loss + (F.smooth_l1_loss(vp.norm(dim=-1), vq.norm(dim=-1), beta=0.2, reduction="none") * rk * v_weights).sum()
+        acc_loss = acc_loss + (F.smooth_l1_loss(vp.diff(dim=1), vq.diff(dim=1), beta=0.25, reduction="none").mean(-1) * rk[:, 1:] * a_weights).sum()
+    trajectory = trajectory + 0.35 * vel_loss / v_denom + 0.35 * spd_loss / v_denom + 0.2 * acc_loss / a_denom
 
     mask = notes & (w > 0)
     mu, std, corr = landing_params(landing[mask])

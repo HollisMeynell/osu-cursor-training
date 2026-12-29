@@ -32,7 +32,7 @@ def export(run_dir, out, args=None):
         raise ValueError("unexpected or non-finite model parameters")
     payload = b"".join(state[k].numpy().astype("<f4").tobytes() for k in names)
     step = ck["train_meta"]["step_ms"]
-    binary = struct.pack("<8sII", b"OSUCM005", step, zlib.crc32(payload)) + payload
+    binary = struct.pack("<8sII", b"OSUCM006", step, zlib.crc32(payload)) + payload
     out.mkdir(parents=True, exist_ok=True)
     (out / "model.bin").write_bytes(binary)
 

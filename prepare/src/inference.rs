@@ -7,7 +7,8 @@ const H: usize = 128;
 const K: usize = 5;
 const SLIDER_IN: usize = 24;
 const SLIDER_OUT: usize = 24;
-const OUT: usize = 16;
+const NUM_MODES: usize = 3;
+const OUT: usize = NUM_MODES * 8 + 8 + NUM_MODES; // 35: 24 means + 4 scales + 4 rhos + 3 mode logits
 
 struct Linear {
     weights: Vec<f32>,
@@ -143,8 +144,8 @@ impl Model {
             + H * (H * K + 1)
             + 2 * 6 * H * (H + 1)
             + (OUT + 5) * (2 * H + 1);
-        if data.len() != 16 + 4 * COUNT || &data[..8] != b"OSUCM005" {
-            return Err("expected cursor-bi-v2 model (OSUCM005), run just train-all first");
+        if data.len() != 16 + 4 * COUNT || &data[..8] != b"OSUCM006" {
+            return Err("expected cursor-bi-v3 model (OSUCM006), run just train-all first");
         }
         let ms = u32::from_le_bytes(data[8..12].try_into().unwrap());
         let payload = &data[16..];
@@ -218,13 +219,13 @@ impl Model {
     fn forward(&mut self, raw: &[[f32; RAW_DIM]]) -> Vec<Vec<f32>> {
         let features = geometry(raw, &self.slider_encoder);
         let h1 = conv1d_dilated(&features, &self.conv_in, F, 1);
-        let mut h2 = conv1d_dilated(&h1, &self.conv_mid, H, 2);
+        let mut h2 = conv1d_dilated(&h1, &self.conv_mid, H, 3);
         for (dst, src) in h2.iter_mut().zip(&h1) {
             for (a, b) in dst.iter_mut().zip(src) {
                 *a += *b;
             }
         }
-        let mut h3 = conv1d_dilated(&h2, &self.conv_far, H, 4);
+        let mut h3 = conv1d_dilated(&h2, &self.conv_far, H, 9);
         for (dst, src) in h3.iter_mut().zip(&h2) {
             for (a, b) in dst.iter_mut().zip(src) {
                 *a += *b;
@@ -285,12 +286,71 @@ impl Model {
                 x
             })
             .collect();
+        let outputs = self.forward(&raw);
+        let t_len = steps.len();
+        // Pick one consistent trajectory mode per note-to-note segment.
+        let mut bounds = vec![0usize];
+        for &t in notes {
+            let k = steps.partition_point(|s| s.points[3].time < t - 0.01);
+            if k + 1 < t_len && k + 1 > *bounds.last().unwrap() {
+                bounds.push(k + 1);
+            }
+        }
+        if *bounds.last().unwrap() != t_len {
+            bounds.push(t_len);
+        }
+        let mut chosen: Vec<Labels> = vec![[[0f32; 2]; 4]; t_len];
+        for seg in bounds.windows(2) {
+            let (seg_a, seg_b) = (seg[0], seg[1]);
+            if seg_a >= seg_b {
+                continue;
+            }
+            let mut avg = [0f32; NUM_MODES];
+            for y in &outputs[seg_a..seg_b] {
+                for m in 0..NUM_MODES {
+                    avg[m] += y[NUM_MODES * 8 + 8 + m];
+                }
+            }
+            let inv = 1.0 / (seg_b - seg_a) as f32;
+            for v in &mut avg {
+                *v *= inv;
+            }
+            let mode = if self.temperature == 0. {
+                avg.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map_or(0, |(idx, _)| idx)
+            } else {
+                let max_v = avg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut probs = [0f64; NUM_MODES];
+                let mut sum = 0.0;
+                for m in 0..NUM_MODES {
+                    probs[m] = f64::from((avg[m] - max_v).exp());
+                    sum += probs[m];
+                }
+                let mut u = self.uniform() * sum;
+                let mut picked = NUM_MODES - 1;
+                for m in 0..NUM_MODES {
+                    u -= probs[m];
+                    if u <= 0.0 {
+                        picked = m;
+                        break;
+                    }
+                }
+                picked
+            };
+            for i in seg_a..seg_b {
+                let y = &outputs[i];
+                for j in 0..4 {
+                    chosen[i][j] = [y[mode * 8 + j * 2], y[mode * 8 + j * 2 + 1]];
+                }
+            }
+        }
         let mut z = [0f32; 2];
-        let mut outputs = self.forward(&raw);
         // Apply optional drift before anchoring so it cannot move a sampled landing.
         if self.temperature > 0. {
-            for (i, y) in outputs.iter_mut().enumerate() {
-                for (j, p) in y[..OUT].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            for (i, (y, c)) in outputs.iter().zip(chosen.iter_mut()).enumerate() {
+                for j in 0..4 {
                     let r = if i == 0 && j == 0 {
                         0.
                     } else {
@@ -298,10 +358,11 @@ impl Model {
                     };
                     let mag = (-2. * self.uniform().ln()).sqrt();
                     let angle = std::f64::consts::TAU * self.uniform();
-                    let scale = p[2].max(0.) + (-p[2].abs()).exp().ln_1p() + 0.01;
+                    let raw_s = y[NUM_MODES * 8 + j];
+                    let scale = raw_s.max(0.) + (-raw_s.abs()).exp().ln_1p() + 0.01;
                     for (d, e) in [angle.cos(), angle.sin()].into_iter().enumerate() {
                         z[d] = r * z[d] + (1. - r * r).sqrt() * (mag * e) as f32;
-                        p[d] += self.temperature * scale * z[d];
+                        c[j][d] += self.temperature * scale * z[d];
                     }
                 }
             }
@@ -329,24 +390,23 @@ impl Model {
                     std::array::from_fn(|d| {
                         let v = head[d + 2];
                         let scale = v.max(0.) + (-v.abs()).exp().ln_1p() + 0.01;
-                        head[d] + self.landing_strength * scale * noise[d] - outputs[k][4 * j + d]
+                        head[d] + self.landing_strength * scale * noise[d] - chosen[k][j][d]
                     }),
                 ));
             }
         }
         let mut a = 0;
-        outputs
+        chosen
             .into_iter()
             .enumerate()
-            .map(|(i, y)| {
+            .map(|(i, c)| {
                 std::array::from_fn(|j| {
-                    let p = &y[j * 4..j * 4 + 4];
                     let t = steps[i].points[j].time;
                     while a + 1 < anchors.len() && anchors[a + 1].0 <= t {
                         a += 1;
                     }
                     let (start, left) = anchors[a];
-                    let mut pos = [p[0] + left[0], p[1] + left[1]];
+                    let mut pos = [c[j][0] + left[0], c[j][1] + left[1]];
                     if let Some(&(end, right)) = anchors.get(a + 1) {
                         let u = ((t - start) / (end - start)) as f32;
                         let blend = u * u * (3. - 2. * u);

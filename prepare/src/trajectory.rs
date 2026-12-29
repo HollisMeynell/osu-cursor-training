@@ -91,6 +91,14 @@ pub fn crosses_pause(pauses: &[f64], a: f64, b: f64) -> bool {
 fn lerp(a: Vec2, b: Vec2, u: f64) -> Vec2 {
     a.add(b.sub(a).scale(u))
 }
+/// Non-uniform S-curve easing for jumps: linear on fast streams (<=80ms),
+/// smoothly transitioning to quintic smootherstep (pause-flick-pause) by 250ms.
+fn jump_ease(u: f64, dt_ms: f64) -> f64 {
+    let u = u.clamp(0., 1.);
+    let alpha = ((dt_ms - 80.) / 170.).clamp(0., 1.);
+    let s5 = u * u * u * (u * (6. * u - 15.) + 10.);
+    u + alpha * (s5 - u)
+}
 fn direction(a: Vec2, b: Vec2) -> Vec2 {
     let d = b.sub(a);
     if d.len_sq() == 0. {
@@ -210,11 +218,13 @@ impl Sweep<'_> {
         let q = if let Some(o) = self.active.last() {
             smooth_reference(o, time)
         } else if let (Some(a), Some(b)) = (self.last, next) {
-            lerp(
-                prev,
-                b.start_pos,
-                (time - a.end_time_real_ms) / (b.start_time_real_ms - a.end_time_real_ms),
-            )
+            let dt = b.start_time_real_ms - a.end_time_real_ms;
+            let u = if dt > 0. {
+                jump_ease((time - a.end_time_real_ms) / dt, dt)
+            } else {
+                1.
+            };
+            lerp(prev, b.start_pos, u)
         } else {
             next.map_or(prev, |o| o.start_pos)
         };
