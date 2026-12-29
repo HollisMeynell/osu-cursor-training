@@ -300,45 +300,56 @@ impl Model {
             bounds.push(t_len);
         }
         let mut chosen: Vec<Labels> = vec![[[0f32; 2]; 4]; t_len];
+        let mut prev_mode: Option<usize> = None;
+        let mut prev_seg_end_q: Option<crate::alignment::Vec2> = None;
         for seg in bounds.windows(2) {
             let (seg_a, seg_b) = (seg[0], seg[1]);
             if seg_a >= seg_b {
                 continue;
             }
-            let mut avg = [0f32; NUM_MODES];
-            for y in &outputs[seg_a..seg_b] {
-                for m in 0..NUM_MODES {
-                    avg[m] += y[NUM_MODES * 8 + 8 + m];
-                }
-            }
-            let inv = 1.0 / (seg_b - seg_a) as f32;
-            for v in &mut avg {
-                *v *= inv;
-            }
-            let mode = if self.temperature == 0. {
-                avg.iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map_or(0, |(idx, _)| idx)
+            let seg_end_q = steps[seg_b - 1].points[3].q;
+            let is_stack_seg = prev_seg_end_q
+                .is_some_and(|pq| seg_end_q.dist(pq) / radius <= 0.35);
+            let mode = if is_stack_seg && let Some(pm) = prev_mode {
+                pm
             } else {
-                let max_v = avg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut probs = [0f64; NUM_MODES];
-                let mut sum = 0.0;
-                for m in 0..NUM_MODES {
-                    probs[m] = f64::from((avg[m] - max_v).exp());
-                    sum += probs[m];
-                }
-                let mut u = self.uniform() * sum;
-                let mut picked = NUM_MODES - 1;
-                for m in 0..NUM_MODES {
-                    u -= probs[m];
-                    if u <= 0.0 {
-                        picked = m;
-                        break;
+                let mut avg = [0f32; NUM_MODES];
+                for y in &outputs[seg_a..seg_b] {
+                    for m in 0..NUM_MODES {
+                        avg[m] += y[NUM_MODES * 8 + 8 + m];
                     }
                 }
-                picked
+                let inv = 1.0 / (seg_b - seg_a) as f32;
+                for v in &mut avg {
+                    *v *= inv;
+                }
+                if self.temperature == 0. {
+                    avg.iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map_or(0, |(idx, _)| idx)
+                } else {
+                    let max_v = avg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut probs = [0f64; NUM_MODES];
+                    let mut sum = 0.0;
+                    for m in 0..NUM_MODES {
+                        probs[m] = f64::from((avg[m] - max_v).exp());
+                        sum += probs[m];
+                    }
+                    let mut u = self.uniform() * sum;
+                    let mut picked = NUM_MODES - 1;
+                    for m in 0..NUM_MODES {
+                        u -= probs[m];
+                        if u <= 0.0 {
+                            picked = m;
+                            break;
+                        }
+                    }
+                    picked
+                }
             };
+            prev_mode = Some(mode);
+            prev_seg_end_q = Some(seg_end_q);
             for i in seg_a..seg_b {
                 let y = &outputs[i];
                 for j in 0..4 {
@@ -397,7 +408,11 @@ impl Model {
                 let pos = step.points[j].q;
                 let noise = if let Some((prev_pos, prev_noise)) = prev_note {
                     let dist_r = (pos.dist(prev_pos) / radius) as f32;
-                    let rho_stack = (-dist_r / 0.5).exp();
+                    let rho_stack = if dist_r <= 0.35 {
+                        1.0
+                    } else {
+                        (-(dist_r - 0.35) / 0.5).exp()
+                    };
                     let s = (1. - rho_stack * rho_stack).max(0.).sqrt();
                     [
                         rho_stack * prev_noise[0] + s * fresh[0],

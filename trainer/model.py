@@ -91,6 +91,8 @@ class ResidualTrajectoryModel(nn.Module):
         rng = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
         # Select one consistent trajectory mode per note-to-note segment to prevent
         # unimodal averaging and mid-jump mode-switching jitter.
+        q = features[..., 3:27].reshape(*features.shape[:2], 4, 6)[..., :2]
+        radius = features[..., 1:2].unsqueeze(2)
         chosen = torch.empty((b_size, t_len, 4, 2), device=means.device, dtype=means.dtype)
         for b in range(b_size):
             bounds = [0]
@@ -98,20 +100,27 @@ class ResidualTrajectoryModel(nn.Module):
                 step_bounds = sorted({int(i) // 4 + 1 for i in note_indices[b] if 0 <= int(i) // 4 + 1 < t_len})
                 bounds.extend(step_bounds)
             bounds.append(t_len)
+            prev_k = None
+            prev_end_q = None
             for seg_a, seg_b in zip(bounds[:-1], bounds[1:]):
                 if seg_a >= seg_b:
                     continue
-                seg_logits = mode_logits[b, seg_a:seg_b].mean(dim=0)
-                if temperature == 0:
-                    k = int(seg_logits.argmax().item())
+                seg_end_q = q[b, seg_b - 1, 3]
+                seg_r = features[b, seg_b - 1, 1].clamp_min(1.0)
+                is_stack = prev_end_q is not None and float((seg_end_q - prev_end_q).norm() / seg_r) <= 0.35
+                if is_stack and prev_k is not None:
+                    k = prev_k
                 else:
-                    probs = F.softmax(seg_logits, dim=-1)
-                    k = int(torch.multinomial(probs, 1, generator=rng).item())
+                    seg_logits = mode_logits[b, seg_a:seg_b].mean(dim=0)
+                    if temperature == 0:
+                        k = int(seg_logits.argmax().item())
+                    else:
+                        probs = F.softmax(seg_logits, dim=-1)
+                        k = int(torch.multinomial(probs, 1, generator=rng).item())
+                prev_k = k
+                prev_end_q = seg_end_q
                 chosen[b, seg_a:seg_b] = means[b, seg_a:seg_b, k]
         mean = chosen
-
-        q = features[..., 3:27].reshape(*features.shape[:2], 4, 6)[..., :2]
-        radius = features[..., 1:2].unsqueeze(2)
         if temperature == 0:
             residual = mean
         else:
@@ -151,7 +160,7 @@ class ResidualTrajectoryModel(nn.Module):
                 noise = fresh.clone()
                 for n_i in range(1, idx.numel()):
                     dist_r = (note_q[n_i] - note_q[n_i - 1]).norm() / note_r[n_i]
-                    rho_stack = torch.exp(-dist_r / 0.5)
+                    rho_stack = torch.exp(-(dist_r - 0.35).clamp_min(0.0) / 0.5)
                     s = (1 - rho_stack.square()).clamp_min(0.0).sqrt()
                     noise[n_i] = rho_stack * noise[n_i - 1] + s * fresh[n_i]
                 target = mu + landing_strength * std * noise
