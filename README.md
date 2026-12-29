@@ -10,10 +10,10 @@ Use a trusted local checkpoint and a Standard NoMod difficulty. No replay or tra
 
 ```sh
 just preview-build  # once, with ../osu-beatmap-preview on feature/neural-preview
-just preview-web runs/latest/best.pt "path/to/map.osu"
+just preview-web latest "path/to/map.osu"  # runs/latest/best.pt
 ```
 
-Open http://127.0.0.1:8787, load the same difficulty and import the trajectory JSON next to the checkpoint under playback settings > 画面 > 其他. See [quick preview](docs/USAGE.md#web-preview) for switching models and seeds.
+Open http://127.0.0.1:8787, load the same difficulty and import `runs/latest/previews/map.trajectory.json` under playback settings > 画面 > 其他. See [quick preview](docs/USAGE.md#web-preview) for switching models.
 
 ## Structure
 

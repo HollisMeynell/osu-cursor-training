@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use rosu_map::section::hit_objects::{CurveBuffers, HitObjectKind};
+use rosu_map::section::hit_objects::{Curve, CurveBuffers, HitObjectKind};
 use rosu_replay::{Mod as LegacyMod, Replay};
 
 use crate::decode::{DecodedScorePair, ManifestMod, ScoreFailure};
@@ -102,6 +102,7 @@ pub struct AlignedObject {
     pub start_time_real_ms: f64,
     pub end_time_real_ms: f64,
     pub stack_height: i32,
+    pub slider: Option<(i32, Curve)>,
 }
 
 /// Break period on the unified real-time millisecond axis.
@@ -157,8 +158,8 @@ pub fn align_score(mut decoded: DecodedScorePair) -> Result<AlignedScore, ScoreF
     let mods = resolve_and_validate_mods(&decoded.record.mods, &decoded.replay)
         .map_err(|(reason, detail)| make_err(reason, detail))?;
 
-    let AlignedMap { effective_cs, effective_ar, circle_radius, preempt_real_ms, objects, breaks } =
-        align_map(&mut decoded.beatmap, &mods).map_err(|(reason, detail)| make_err(reason, detail))?;
+    let Geometry { effective_cs, effective_ar, circle_radius, preempt_real_ms, objects, breaks } =
+        align_beatmap(&mut decoded.beatmap, &mods, make_err)?;
     let inv_rate = 1.0 / mods.clock_rate;
     let pauses_real_ms: Vec<f64> = decoded
         .pauses_map_ms
@@ -204,16 +205,21 @@ pub fn align_score(mut decoded: DecodedScorePair) -> Result<AlignedScore, ScoreF
     })
 }
 
-pub struct AlignedMap {
-    effective_cs: f32,
-    effective_ar: f32,
+pub struct Geometry {
+    pub effective_cs: f32,
+    pub effective_ar: f32,
     pub circle_radius: f64,
     pub preempt_real_ms: f64,
     pub objects: Vec<AlignedObject>,
     pub breaks: Vec<BreakSpanReal>,
 }
 
-pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<AlignedMap, (String, String)> {
+pub fn align_beatmap<E>(
+    beatmap: &mut rosu_map::Beatmap,
+    mods: &ModConfig,
+    make_err: impl Fn(String, String) -> E,
+) -> Result<Geometry, E> {
+    // Compute effective difficulty matching osu!lazer & osu-beatmap-preview.
     let mut effective_cs = beatmap.circle_size;
     let mut effective_ar = beatmap.approach_rate;
     if mods.hard_rock {
@@ -221,7 +227,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
         effective_ar = (effective_ar * 1.4).min(10.0);
     }
     if !effective_cs.is_finite() || !effective_ar.is_finite() {
-        return Err((
+        return Err(make_err(
             "invalid_beatmap_difficulty".to_string(),
             format!("non-finite CS ({effective_cs}) or AR ({effective_ar})"),
         ));
@@ -233,7 +239,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
             as f64;
     let circle_radius = OBJECT_RADIUS * object_scale;
     if !circle_radius.is_finite() || circle_radius <= 0.0 {
-        return Err((
+        return Err(make_err(
             "invalid_circle_radius".to_string(),
             format!("computed circle_radius={circle_radius} from CS={effective_cs}"),
         ));
@@ -249,7 +255,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
     for (object_index, obj) in beatmap.hit_objects.iter_mut().enumerate() {
         let start_time_map = obj.start_time;
         if !start_time_map.is_finite() || start_time_map.abs() > 86_400_000.0 {
-            return Err((
+            return Err(make_err(
                 "invalid_object_time".to_string(),
                 format!("object {object_index} has invalid start_time={start_time_map}"),
             ));
@@ -265,7 +271,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
                 };
                 let pos = Vec2::new(x, y);
                 if !pos.is_finite() {
-                    return Err((
+                    return Err(make_err(
                         "invalid_object_coord".to_string(),
                         format!("circle {object_index} has non-finite position"),
                     ));
@@ -278,6 +284,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
                     start_time_map,
                     end_time_map: start_time_map,
                     stack_height: 0,
+                    slider: None,
                 });
             }
             HitObjectKind::Slider(slider) => {
@@ -294,7 +301,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
                     || !slider.velocity.is_finite()
                     || slider.velocity <= 0.0
                 {
-                    return Err((
+                    return Err(make_err(
                         "invalid_slider_geometry".to_string(),
                         format!(
                             "slider {object_index} has invalid span_count={span_count} or velocity={}",
@@ -305,7 +312,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
 
                 let duration_map = slider.duration_with_bufs(&mut bufs);
                 if !duration_map.is_finite() || duration_map < 0.0 || duration_map > 86_400_000.0 {
-                    return Err((
+                    return Err(make_err(
                         "invalid_slider_duration".to_string(),
                         format!("slider {object_index} has invalid duration={duration_map}"),
                     ));
@@ -321,7 +328,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
                     f64::from(slider.pos.y + end_rel.y),
                 );
                 if !start_pos.is_finite() || !end_pos.is_finite() {
-                    return Err((
+                    return Err(make_err(
                         "invalid_slider_coord".to_string(),
                         format!("slider {object_index} has non-finite start/end coordinate"),
                     ));
@@ -335,6 +342,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
                     start_time_map,
                     end_time_map: start_time_map + duration_map,
                     stack_height: 0,
+                    slider: Some((span_count, curve.to_owned_curve())),
                 });
             }
             HitObjectKind::Spinner(spinner) => {
@@ -352,10 +360,11 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
                     start_time_map,
                     end_time_map: start_time_map + duration_map,
                     stack_height: 0,
+                    slider: None,
                 });
             }
             HitObjectKind::Hold(_) => {
-                return Err((
+                return Err(make_err(
                     "unsupported_hold_object".to_string(),
                     format!("object {object_index} is a mania Hold object in a standard beatmap"),
                 ));
@@ -396,6 +405,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
                 start_time_real_ms: obj.start_time_map * inv_rate,
                 end_time_real_ms: obj.end_time_map * inv_rate,
                 stack_height: obj.stack_height,
+                slider: obj.slider,
             }
         })
         .collect();
@@ -410,7 +420,7 @@ pub fn align_map(beatmap: &mut rosu_map::Beatmap, mods: &ModConfig) -> Result<Al
         })
         .collect();
 
-    Ok(AlignedMap { effective_cs, effective_ar, circle_radius, preempt_real_ms, objects, breaks })
+    Ok(Geometry { effective_cs, effective_ar, circle_radius, preempt_real_ms, objects, breaks })
 }
 
 /// Standard osu! preempt formula in beatmap milliseconds (before clock rate scaling).
@@ -768,6 +778,7 @@ fn check_legacy_mod_bits(bits: LegacyMod, primary: &ModConfig) -> Result<(), (St
 }
 
 struct PreStackObject {
+    slider: Option<(i32, Curve)>,
     object_index: usize,
     kind: AlignedObjectKind,
     start_pos: Vec2,

@@ -12,16 +12,15 @@
 
 ```sh
 just preview-build  # 首次使用或播放器代码更新后执行
-just preview-web runs/latest/best.pt "path/to/map.osu"
+just preview-web latest "path/to/map.osu"  # latest 对应 runs/latest/best.pt
 ```
 
-打开 http://127.0.0.1:8787 加载同一张谱面, 在播放设置的 `画面 > 其他 > 导入轨迹 JSON` 选择终端打印的文件, 默认在 checkpoint 旁边, 文件名为 `map.trajectory.json`. 播放器不校验谱面身份. 在同一时间点切换 `human` 和 `neural` 对比, 模型只替换符合条件的物件间移动, 其余区间和按键沿用 Human.
+打开 http://127.0.0.1:8787 加载同一张谱面, 在播放设置的 `画面 > 其他 > 导入轨迹 JSON` 选择 `runs/latest/previews/map.trajectory.json`. 播放器不校验谱面身份. 在同一时间点切换 `human` 和 `neural` 对比. 轨迹从 V2 推理结果重采样, 转盘和休息等未预测区间及按键沿用 Human. 若要看生成的按键, 在回放模式加载同目录的 `.osr`.
 
 播放器运行期间, 可另开终端重新生成并导入轨迹, 不需要重启服务:
 
 ```sh
-just preview runs/latest/best.pt "path/to/map.osu" --seed 123 --out runs/sample.json
-just preview runs/latest/best.pt "path/to/map.osu" --sample-mode argmax --out runs/argmax.json
+just preview-osu latest "path/to/map.osu"
 ```
 
 ## 1. 环境准备
@@ -40,6 +39,28 @@ just preview runs/latest/best.pt "path/to/map.osu" --sample-mode argmax --out ru
 ```sh
 just --list
 ```
+
+### 命令速查
+
+以下命令均在仓库根目录执行。方括号表示可省略的位置参数，执行时不用输入括号。最后一列列出可以追加选项的子命令。
+
+| 命令 | 默认路径或行为 | 追加选项传给 |
+|---|---|---|
+| `just catalog-stats` | 统计匹配成绩，不写清单 | `stats` |
+| `just catalog [out]` | 写入 `data/catalog` | `export`（清单） |
+| `just prepare-inspect [manifest]` | 检查 `data/catalog/manifest.jsonl` | `inspect` |
+| `just prepare [manifest] [out]` | 读取同一默认清单，写入 `data/dataset` | `build` |
+| `just trainer-sync` | 按锁文件同步训练环境 | 无 |
+| `just train [dataset]` | 读取 `data/dataset`，自动创建带时间戳的运行目录 | `train.py` |
+| `just train-all [run_name] [dataset]` | 读取 `data/dataset`，训练、评估并导出到 `runs/latest/` 下 | 仅 `train.py` |
+| `just evaluate run_dir [dataset]` | 用 `data/dataset` 评估指定运行目录 | `evaluate.py` |
+| `just export run_dir [dataset]` | 默认从 `data/dataset` 取对照样本，写入 `run_dir/export/` | `export.py` |
+| `just preview run_name beatmap_id` | 在 `runs/<run_name>/previews/` 生成回放 | 无 |
+| `just build-cs-win` | 发布 Windows x64 版清单工具 | 无 |
+
+**追加选项前要填齐前面的位置参数**，即使使用默认路径也一样。例如，训练一轮用 `just train data/dataset --epochs 1`。可用 `just --dry-run train data/dataset --epochs 1` 查看展开后的命令，不启动训练。
+
+`run_name` 只填名称（如 `exp1`），`run_dir` 填目录路径（如 `runs/exp1`）。直接运行 `just` 会执行首个配方 `build-cs-win`。
 
 ---
 
@@ -99,9 +120,7 @@ just catalog-stats --data-dir /path/to/lazer --min-stars 3.0 --max-stars 6.5 --m
 just catalog data/catalog --min-stars 3.0 --max-stars 6.5 --min-acc 90 --min-length 30
 
 # 分星级抽样示例：每 0.5* 一档，按 ACC 降序各取前 2000 条
-just catalog data/catalog \
-  --min-stars 3.0 --max-stars 6.5 --min-acc 90 --min-length 30 \
-  --sort acc --star-bucket 0.5 --per-bucket-limit 2000
+just catalog data/catalog --min-stars 3.0 --max-stars 6.5 --min-acc 90 --min-length 30 --sort acc --star-bucket 0.5 --per-bucket-limit 2000
 ```
 
 常用筛选参数（`catalog-stats` 与 `catalog` 通用）：
@@ -113,6 +132,15 @@ just catalog data/catalog \
 - `--star-bucket <步长>` + `--per-bucket-limit <N>`：按星级分档排序截断
 
 产出文件：`data/catalog/manifest.jsonl`、`data/catalog/rejected.jsonl`、`data/catalog/summary.json`。
+
+#### 可选：发布 Windows x64 单文件工具
+
+在本机用 `just catalog` 导出时可跳过此步。若要在另一台 Windows x64 电脑上单独运行清单工具，可执行 `just build-cs-win`，将生成的 `catalog/publish/win-x64/LazerCatalog.exe` 复制过去。目标机需安装 .NET 8 或更高版本的运行时。在该文件所在目录打开 PowerShell，直接调用子命令：
+
+```powershell
+.\LazerCatalog.exe stats --min-acc 90
+.\LazerCatalog.exe export --out data/catalog --min-acc 90
+```
 
 ---
 
@@ -155,7 +183,7 @@ just prepare data/catalog/manifest.jsonl data/dataset --max-frame-gap-ms 50 --mi
 just train-all exp1
 ```
 
-可透传任意训练超参数（例如调小/调大轮数、批大小、CPU 线程数或早停）：
+省略实验名时默认写入 `runs/latest/`。要保留多次实验结果，请使用不同的实验名。`train-all` 已设置 `--run-dir`，无需再传 `--run-dir` 或 `--run-name`。追加的参数只用于训练，如需单独设置评估或导出选项，请用方式 B。
 
 ```sh
 just train-all exp1 data/dataset --epochs 20 --batch-size 128 --lr 0.001 --num-threads 8
@@ -182,10 +210,25 @@ just export runs/exp1 data/dataset
 - `--val-ratio <float>`：按谱面分组的验证集目标占比（默认 `0.15`）
 - `--smoothness-weight <float>`：可选二阶加速度平滑约束权重（默认 `0.0`）
 - `--patience <N>`：验证集 NLL 早停容忍轮数（默认 `0`，不早停）
-- `--num-threads <N>`：指定 PyTorch CPU 线程数
+- `--num-threads <N|all>`：控制特征统计和 PyTorch 算子的线程数。默认用全部可用逻辑处理器分块计算特征统计，模型训练沿用 PyTorch 的默认线程数。要让模型也使用全部逻辑处理器，可运行 `just train-all exp1 data/dataset --num-threads all`。比较相同批大小下的 `seg/s` 可以判断增加线程是否加速。
 - `--seed <int>`：固定随机种子（默认 `42`）
 
 ---
+
+### 预览指定谱面的光标移动
+
+```powershell
+just preview exp1 2618287
+```
+
+参数依次是 `runs/` 下的训练目录名和单个难度的 Beatmap ID。谱面须已收录在
+`data/catalog/manifest.jsonl` 中，且对应的本地 lazer 谱面文件仍可读取。
+命令每次从 `runs/exp1/best.pt` 导出预览专用权重到 `runs/exp1/previews/model/`，
+再由 Rust 运行 GRU 和 MDN 推理，生成或覆盖 `runs/exp1/previews/2618287.osr`。
+
+用 osu!lazer 打开该文件即可观看。回放使用原速、NoFail、无按键，出现 Miss 属于预期。
+物件间移动使用固定种子 42 采样分量均值。滑条按曲线跟随，转盘使用圆周运动，
+休息后的首跳和不满足训练条件的移动使用平滑插值。预览不读取原始玩家回放。
 
 ## 4. 拿到结果：产物说明
 

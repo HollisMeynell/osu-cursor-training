@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::alignment::{
-    AlignedMap, AlignedObject, AlignedObjectKind, AlignedScore, BreakSpanReal, CursorFrameReal,
-    PLAYFIELD_HEIGHT, PLAYFIELD_WIDTH, Vec2,
+    AlignedObjectKind, AlignedScore, CursorFrameReal, PLAYFIELD_HEIGHT, PLAYFIELD_WIDTH, Vec2,
 };
 use crate::features::{
     ContextEdge, INPUT_DIM, SAMPLE_POINTS, TARGET_DIM, TargetRejectReason, build_input_features,
@@ -262,7 +261,10 @@ pub fn extract_segments(aligned: &AlignedScore, config: &FilterConfig) -> Extrac
         let wp_a = waypoints[k];
         let wp_b = waypoints[k + 1];
 
-        if cuts_sequence(wp_a, wp_b) {
+        // Internal slider span: not a normal inter-object move; cuts GRU sequence.
+        let is_slider_internal =
+            wp_a.is_slider_head && wp_b.is_slider_tail && wp_a.object_index == wp_b.object_index;
+        if is_slider_internal || wp_b.reset_before {
             flush_seq(&mut current_samples, &mut current_first_obj, &mut sequences);
             continue;
         }
@@ -362,54 +364,32 @@ pub fn extract_segments(aligned: &AlignedScore, config: &FilterConfig) -> Extrac
     ExtractedScoreSegments { sequences, stats }
 }
 
-#[derive(Serialize)]
-pub struct InferenceSegment {
-    start_ms: f64,
-    end_ms: f64,
-    start: [f64; 2],
-    end: [f64; 2],
-    features: [f32; INPUT_DIM],
-    reset: bool,
-}
-
-pub fn inference_segments(map: &AlignedMap, config: &FilterConfig) -> Vec<InferenceSegment> {
-    let waypoints = build_waypoints(&map.objects, &map.breaks, config);
-    let mut segments = Vec::new();
-    let mut last_end = f64::NEG_INFINITY;
-    let mut next_index = None;
-    for (k, pair) in waypoints.windows(2).enumerate() {
+/// Indexed by destination object. None marks a reset or a non-modelled move.
+pub fn preview_features(map: &crate::alignment::Geometry) -> Vec<Option<[f32; INPUT_DIM]>> {
+    let config = FilterConfig::default();
+    let points = build_waypoints(&map.objects, &map.breaks, &config);
+    let mut features = vec![None; map.objects.len()];
+    for (k, pair) in points.windows(2).enumerate() {
         let (a, b) = (pair[0], pair[1]);
-        if cuts_sequence(a, b) || a.time_real_ms < last_end || check_geometry(a, b, config).is_err() {
+        if b.reset_before || a.object_index == b.object_index || check_move(a, b, &config).is_err() {
             continue;
         }
-        let Some(features) = build_input_features(
-            &build_context_window(&waypoints, k),
+        features[b.object_index] = build_input_features(
+            &build_context_window(&points, k),
             map.circle_radius,
             map.preempt_real_ms,
             a.is_slider_tail,
             b.is_slider_head,
-        ) else {
-            continue;
-        };
-        segments.push(InferenceSegment {
-            start_ms: a.time_real_ms,
-            end_ms: b.time_real_ms,
-            start: [a.pos.x, a.pos.y],
-            end: [b.pos.x, b.pos.y],
-            features,
-            reset: next_index != Some(k),
-        });
-        next_index = Some(k + 1);
-        last_end = b.time_real_ms;
+        );
     }
-    segments
+    features
 }
 
-fn cuts_sequence(a: Waypoint, b: Waypoint) -> bool {
-    b.reset_before || (a.is_slider_head && b.is_slider_tail && a.object_index == b.object_index)
-}
-
-fn build_waypoints(objects: &[AlignedObject], breaks: &[BreakSpanReal], config: &FilterConfig) -> Vec<Waypoint> {
+fn build_waypoints(
+    objects: &[crate::alignment::AlignedObject],
+    breaks: &[crate::alignment::BreakSpanReal],
+    config: &FilterConfig,
+) -> Vec<Waypoint> {
     let mut waypoints = Vec::with_capacity(objects.len() * 2);
     let mut last_end: Option<f64> = None;
     let mut pending_reset = true;
@@ -519,35 +499,6 @@ fn build_context_window(waypoints: &[Waypoint], k: usize) -> [ContextEdge; 5] {
     ctx
 }
 
-fn check_geometry(wp_a: Waypoint, wp_b: Waypoint, config: &FilterConfig) -> Result<(), &'static str> {
-    let dt_ab = wp_b.time_real_ms - wp_a.time_real_ms;
-    if wp_a.is_slider_tail {
-        if !config.include_slider_exits {
-            return Err("slider_exit_disabled");
-        }
-        if dt_ab < config.min_slider_exit_gap_ms {
-            return Err("slider_exit_too_tight");
-        }
-    }
-
-    if !dt_ab.is_finite() || dt_ab <= 0.0 {
-        return Err("non_positive_dt");
-    }
-    if dt_ab < config.min_dt_ms {
-        return Err("dt_too_short");
-    }
-    if dt_ab > config.max_dt_ms {
-        return Err("dt_too_long");
-    }
-
-    let map_dist = wp_b.pos.dist(wp_a.pos);
-    if !map_dist.is_finite() || map_dist < config.min_map_distance_px {
-        return Err("map_distance_too_small");
-    }
-
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn evaluate_candidate(
     aligned: &AlignedScore,
@@ -559,10 +510,11 @@ fn evaluate_candidate(
     end_is_slider: bool,
     config: &FilterConfig,
 ) -> Result<SegmentSample, &'static str> {
-    check_geometry(wp_a, wp_b, config)?;
     let t_a = wp_a.time_real_ms;
     let t_b = wp_b.time_real_ms;
     let dt_ab = t_b - t_a;
+
+    check_move(wp_a, wp_b, config)?;
 
     // Cut segments overlapping recorded lazer pauses.
     if aligned
@@ -933,4 +885,33 @@ fn turn_angle_bucket(prev_edge: ContextEdge, cur_edge: ContextEdge) -> &'static 
     } else {
         "05_160-180deg_straight"
     }
+}
+
+fn check_move(wp_a: Waypoint, wp_b: Waypoint, config: &FilterConfig) -> Result<(), &'static str> {
+    let dt_ab = wp_b.time_real_ms - wp_a.time_real_ms;
+    if wp_a.is_slider_tail {
+        if !config.include_slider_exits {
+            return Err("slider_exit_disabled");
+        }
+        if dt_ab < config.min_slider_exit_gap_ms {
+            return Err("slider_exit_too_tight");
+        }
+    }
+
+    if !dt_ab.is_finite() || dt_ab <= 0.0 {
+        return Err("non_positive_dt");
+    }
+    if dt_ab < config.min_dt_ms {
+        return Err("dt_too_short");
+    }
+    if dt_ab > config.max_dt_ms {
+        return Err("dt_too_long");
+    }
+
+    let map_dist = wp_b.pos.dist(wp_a.pos);
+    if !map_dist.is_finite() || map_dist < config.min_map_distance_px {
+        return Err("map_distance_too_small");
+    }
+
+    Ok(())
 }
