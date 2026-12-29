@@ -15,12 +15,12 @@ ARCHITECTURE = "cursor-bi-v3"
 
 def sampling_args(parser):
     parser.add_argument("--temperature", type=float, help="Continuous OU noise strength (default 0.15)")
-    parser.add_argument("--landing-strength", type=float, help="Per-note offset strength (default 0.5)")
+    parser.add_argument("--landing-strength", type=float, help="Per-note offset strength (checkpoint or 1.0)")
     parser.add_argument("--noise-ms", type=float, help="OU correlation time in ms (default 80)")
 
 
 def sampling_options(args, checkpoint=None):
-    options = dict(temperature=0.15, noise_ms=80.0, landing_strength=0.5)
+    options = dict(temperature=0.15, noise_ms=80.0, landing_strength=1.0)
     options.update((checkpoint or {}).get("sampling", {}))
     for key in options:
         value = getattr(args, key, None)
@@ -43,6 +43,66 @@ def geometry(x):
                       (q[:, :, -1] - x.new_tensor([256, 192])) / 192,
                       delta.flatten(2), p[..., 2:].flatten(2),
                       x[..., 51:63], x[..., 27:51]), -1)
+
+
+def smooth_sliders(path, features, drift):
+    # Filter absolute positions, not residuals relative to a reversing ball.
+    slider = features[..., 27:51]
+    context = features[..., 51:63]
+    extent = context[..., 10]
+    repeats = (slider[..., 2] >= 3) & (extent < 1.6)
+    active = (slider[..., 0] > 0) & (repeats | ((slider[..., 2] == 1) & (slider[..., 1] > .12)))
+    for b in range(path.size(0)):
+        flat = path[b].flatten(0, 1)
+        times = (features[b, :, 0].double() / 4).repeat_interleave(4).cumsum(0)
+        step_ends = times[3::4].contiguous()
+        starts = torch.where(active[b] & (slider[b, :, 3] == 0))[0]
+        for i in starts.tolist():
+            if not i:
+                continue
+            start = 4 * i - 1
+            duration = float(slider[b, i, 1]) * 1000
+            span = duration / float(slider[b, i, 2])
+            end_step = int(torch.searchsorted(step_ends, times[start] + duration - .01))
+            if end_step >= slider.size(1) or slider[b, end_step, 4] != 1 or span <= 0:
+                continue
+            if context[b, i:end_step, :2].any():
+                continue
+            end = end_step * 4 + 3
+            t = times[start:end + 1]
+            p = flat[start:end + 1]
+            repeat = bool(repeats[b, i])
+            width = min(span, 100.) if repeat else min(duration * .14, 56.)
+            left = torch.searchsorted(t, t - width + .001)
+            right = torch.searchsorted(t, t + width + .001)
+            if repeat:
+                # A fast following jump needs the early departure, not a forced hold.
+                exit_ms = min(60., width * .75) * (1 - context[b, i, 8] / 4).clamp(0, 1)
+                inside = (t >= t[0] + min(40., width * .5)) & (t <= t[-1] - exit_ms)
+                interior = torch.where(inside)[0]
+                if not interior.numel():
+                    continue
+                first, last = interior[0], interior[-1]
+                left = left.clamp(first, last)
+                right = right.clamp(first + 1, last + 1)
+            ids = left[:, None] + torch.arange(int((right - left).max()), device=t.device)
+            valid = ids < right[:, None]
+            ids = ids.clamp_max(len(t) - 1)
+            u = ((t[ids] - t[:, None]) / width).float()
+            weights = valid.float() if repeat else valid * (1 - u.square()).clamp_min(0).square()
+            center = (p[ids] * weights[..., None]).sum(1) / weights.sum(1, keepdim=True).clamp_min(1)
+            edge_ms = torch.minimum(t - t[0], t[-1] - t).float()
+            edge = (edge_ms / width).clamp(0, 1)
+            follow = (p - center).norm(dim=-1) / features[b, i, 1]
+            blend = edge.square() * (3 - 2 * edge) * (1 - (follow / .55).pow(4)).clamp(0, 1)
+            blend *= ((1.6 - extent[b, i]) / .5).clamp(0, 1) if repeat else .7
+            p.copy_(torch.lerp(p, center, blend[:, None]))
+            if not repeat and drift is not None:
+                # One body offset, not amplified frame noise that can introduce loops.
+                bias = 6 * drift[b].flatten(0, 1)[(start + end) // 2]
+                bias *= min(1., (duration - 120) / 330) / (bias.norm() / .65).clamp_min(1)
+                ramp = (edge_ms / min(180., duration * .4)).clamp(0, 1)
+                p.add_((ramp.square() * (3 - 2 * ramp))[:, None] * bias * features[b, i, 1])
 
 
 class ResidualTrajectoryModel(nn.Module):
@@ -85,7 +145,7 @@ class ResidualTrajectoryModel(nn.Module):
 
     @torch.no_grad()
     def generate(self, features, seed=None, *, temperature=0.15, noise_ms=80.0,
-                 landing_strength=0.5, note_indices=None):
+                 landing_strength=1.0, note_indices=None):
         means, scale, _, mode_logits, landing = self(geometry(features))
         b_size, t_len = means.shape[:2]
         rng = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
@@ -100,27 +160,16 @@ class ResidualTrajectoryModel(nn.Module):
                 step_bounds = sorted({int(i) // 4 + 1 for i in note_indices[b] if 0 <= int(i) // 4 + 1 < t_len})
                 bounds.extend(step_bounds)
             bounds.append(t_len)
-            prev_k = None
-            prev_end_q = None
             for seg_a, seg_b in zip(bounds[:-1], bounds[1:]):
-                if seg_a >= seg_b:
-                    continue
-                seg_end_q = q[b, seg_b - 1, 3]
-                seg_r = features[b, seg_b - 1, 1].clamp_min(1.0)
-                is_stack = prev_end_q is not None and float((seg_end_q - prev_end_q).norm() / seg_r) <= 0.35
-                if is_stack and prev_k is not None:
-                    k = prev_k
+                seg_logits = mode_logits[b, seg_a:seg_b].mean(dim=0)
+                if temperature == 0:
+                    k = int(seg_logits.argmax().item())
                 else:
-                    seg_logits = mode_logits[b, seg_a:seg_b].mean(dim=0)
-                    if temperature == 0:
-                        k = int(seg_logits.argmax().item())
-                    else:
-                        probs = F.softmax(seg_logits, dim=-1)
-                        k = int(torch.multinomial(probs, 1, generator=rng).item())
-                prev_k = k
-                prev_end_q = seg_end_q
+                    probs = F.softmax(seg_logits, dim=-1)
+                    k = int(torch.multinomial(probs, 1, generator=rng).item())
                 chosen[b, seg_a:seg_b] = means[b, seg_a:seg_b, k]
         mean = chosen
+        drift = None
         if temperature == 0:
             residual = mean
         else:
@@ -140,7 +189,8 @@ class ResidualTrajectoryModel(nn.Module):
                                           eps.flatten(1, 2).unbind(1))):
                 z = r * z + (1 - r.square()).sqrt() * e if i else e
                 samples.append(z)
-            residual = mean + temperature * motion_gate * scale * torch.stack(samples, 1).reshape_as(mean)
+            drift = temperature * scale * torch.stack(samples, 1).reshape_as(mean)
+            residual = mean + motion_gate * drift
         if landing_strength and note_indices is not None:
             rng_l = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
             offsets = torch.zeros_like(mean).flatten(1, 2)
@@ -154,24 +204,37 @@ class ResidualTrajectoryModel(nn.Module):
                 mu, std, corr = landing_params(landing[b, idx // 4])
                 dx, dy = draws.unbind(-1)
                 fresh = torch.stack((dx, corr * dx + (1 - corr.square()).sqrt() * dy), -1)
-                # Correlate landing noise across closely stacked notes so stationary stacks don't jitter.
-                note_q = q[b].flatten(0, 1)[idx]
+                reference = q[b].flatten(0, 1)
+                note_q = reference[idx]
                 note_r = features[b, idx // 4, 1].clamp_min(1.0)
-                noise = fresh.clone()
-                for n_i in range(1, idx.numel()):
-                    dist_r = (note_q[n_i] - note_q[n_i - 1]).norm() / note_r[n_i]
-                    rho_stack = torch.exp(-(dist_r - 0.35).clamp_min(0.0) / 0.5)
-                    s = (1 - rho_stack.square()).clamp_min(0.0).sqrt()
-                    noise[n_i] = rho_stack * noise[n_i - 1] + s * fresh[n_i]
-                target = mu + landing_strength * std * noise
+                target = mu + landing_strength * std * fresh
+                # Carry absolute position, but never across a slider or a long gap.
+                slider_count = (features[b, :, 27] > 0).long().cumsum(0)[idx // 4]
+                delta = note_q.diff(dim=0) / note_r[1:, None]
+                carry = (1 - delta.norm(dim=-1) / .35).clamp(0, 1)
+                carry *= ((250 - times[idx].diff()) / 100).clamp(0, 1) * (slider_count.diff() == 0)
+                stacked = torch.where(carry > 0)[0].tolist()
+                for n in stacked:
+                    held = target[n] - delta[n]
+                    carry[n] *= ((.85 - held.norm()) / .45).clamp(0, 1)
+                    target[n + 1].lerp_(held, carry[n])
                 values = F.pad(target - residual[b].flatten(0, 1)[idx], (0, 0, 1, 0))
                 right = torch.searchsorted(knots, times).clamp(1, idx.numel())
                 left = right - 1
                 u = ((times - knots[left]) / (knots[right] - knots[left])).clamp(0, 1)
                 blend = (u.square() * (3 - 2 * u)).to(mean.dtype).unsqueeze(-1)
                 offsets[b] = torch.lerp(values[left], values[right], blend)
+                # Dampen excursions between stacked anchors without shifting either endpoint.
+                for n in stacked:
+                    a, c = int(idx[n]), int(idx[n + 1])
+                    mid = slice(a + 1, c)
+                    chord = target[n] + blend[mid] * (target[n + 1] + delta[n] - target[n])
+                    chord -= (reference[mid] - note_q[n]) / note_r[n]
+                    offsets[b, mid].lerp_(chord - residual[b].flatten(0, 1)[mid], carry[n])
             residual = residual + offsets.reshape_as(mean)
-        return q + radius * residual
+        path = q + radius * residual
+        smooth_sliders(path, features, drift)
+        return path
 
 
 def landing_params(raw):
@@ -199,8 +262,35 @@ def scene_weights(features):
     jump_dt_500 = time_since + time_to
     slow_jump = (~is_slider) & (jump_dist_r > 1.2) & (jump_dt_500 > 0.5)
     boost = boost + slow_jump.float() * 0.8 * ((jump_dt_500 - 0.5) / 0.5).clamp(0.0, 1.5)
+    stack = (~is_slider) & (jump_dist_r < .4) & (jump_dt_500 > 0) & (jump_dt_500 < .5)
+    boost = boost + stack.float()
     boost = boost + 0.4 * (-turn_cos).clamp(0.0, 1.0)
     return boost
+
+
+def motion_targets(features, y, ref, dt, dp_true, segment_mean):
+    """Use replay timing or repeat travel to distinguish the three segment modes."""
+    slider = features[..., SLIDER_START:]
+    body = slider[..., 0] > 0
+    has_slider = segment_mean(body.float().unsqueeze(-1)).squeeze(-1) > 0
+    # Project the residual onto reference velocity to estimate lead in milliseconds.
+    # The jump following a slider shares its mode but must not dominate the estimate.
+    keep = (body == has_slider).float()
+    dot = (ref * y).sum((-2, -1)) * keep
+    energy = ref.square().sum((-2, -1)) * keep / dt.clamp_min(1)
+    travel = F.pad(dp_true.norm(dim=-1), (1, 0)).reshape(*dt.shape, 4)
+    compact = body & (slider[..., 2] >= 3) & (features[..., CTX_START + 10] <= 1.6)
+    t = slider[..., 4:5] * slider[..., 1:2] * 1000 - dt[..., None] * y.new_tensor([3, 2, 1, 0])
+    inside = compact[..., None] & (t > 40) & (t < slider[..., 1:2] * 1000 - 60)
+    stats = segment_mean(torch.stack((dot, energy, (travel * inside).sum(-1),
+                                      (ref.norm(dim=-1) * inside).sum(-1)), -1))
+    dot, energy, moved, distance = stats.unbind(-1)
+    lead_ms = dot / energy.clamp_min(1e-6)
+    phase = (lead_ms - 16 * (~has_slider).float()) / 16
+    tracking = 2 * moved / distance.clamp_min(1e-6) - 1
+    score = torch.where(distance > 0, tracking, phase).clamp(-1, 1)
+    target = (1 - (score[..., None] - y.new_tensor([-1, 0, 1])).abs()).clamp_min(0)
+    return target, (energy > .001) | (distance > 0)
 
 
 def loss(params, y, w, velocity, notes, features, *, eff_w=None):
@@ -214,8 +304,9 @@ def loss(params, y, w, velocity, notes, features, *, eff_w=None):
     previous = prev_flat.reshape(z.size(0), NUM_MODES, z.size(1), 4, 2).transpose(1, 2)
     valid = velocity.clone()
     valid[:, 0] = False
+    starts = F.pad(notes[:, :-1], (1, 0)) | ~valid
     r = rho.clone()
-    r[:, :, 0] = rho[:, :, 0] * valid.unsqueeze(-1)
+    r[:, :, 0] = rho[:, :, 0] * (~starts).unsqueeze(-1)
     r_k = r.unsqueeze(2)
     sigma_k = (1 - r_k.square()).sqrt()
     innovation = (z - r_k * previous) / sigma_k
@@ -223,34 +314,62 @@ def loss(params, y, w, velocity, notes, features, *, eff_w=None):
     marginal_k = scale.unsqueeze(2).log() + 3 * torch.log1p(z.square() / 5)
     step_nll_k = (nll_k + marginal_k).mean((-2, -1))  # [B, T, K]
 
-    log_pi = F.log_softmax(mode_logits, dim=-1)
-    mix_nll = -torch.logsumexp(log_pi - step_nll_k, dim=-1)  # [B, T]
-    # Posterior mode responsibilities: pull only the responsible mode to avoid mean collapse.
-    resp = F.softmax((log_pi - step_nll_k).detach(), dim=-1)  # [B, T, K]
+    # A note ends its incoming segment. Split at invalid links and chunk boundaries too.
+    group = starts.long().cumsum(1) - 1
+    count = w.new_zeros(w.shape).scatter_add_(1, group, (w > 0).float()).clamp_min(1)
+
+    def segment_mean(values):
+        ids = group[..., None].expand_as(values)
+        sums = torch.zeros_like(values).scatter_add_(1, ids, values * (w > 0)[..., None])
+        return (sums / count[..., None]).gather(1, ids)
+
+    log_pi = F.log_softmax(segment_mean(mode_logits), dim=-1)
+    # Preserve within-segment scene weighting even when a slider and its exit share a mode.
+    segment_weight = segment_mean(eff_w[..., None]).clamp_min(1e-8)
+    joint = log_pi - segment_mean(step_nll_k * eff_w[..., None]) / segment_weight
+    mix_nll = -torch.logsumexp(joint, dim=-1)
+    resp = F.softmax(joint.detach(), dim=-1)
+    delta_q = features[..., 5:13].reshape(*w.shape, 4, 2)
+    ref = torch.cat((delta_q[:, :, :1], delta_q.diff(dim=2)), dim=2)
+    sub_ms = features[..., 0] * 16
+    ref_step = ref.flatten(1, 2)[:, 1:]
+    dp_true = ref_step + y.flatten(1, 2).diff(dim=1)
+    # Pure posterior routing starves the unused heads once a single mode dominates.
+    targets, routed = motion_targets(features, y, ref, sub_ms, dp_true, segment_mean)
+    strength = .6 * routed.float()
+    mix_nll = torch.lerp(mix_nll, -(targets * joint).sum(-1), strength)
+    resp = torch.lerp(resp, targets, strength[..., None])
     pos_k = F.smooth_l1_loss(means, y.unsqueeze(2).expand_as(means), reduction="none", beta=0.4).mean((-2, -1))
     position = (resp * pos_k).sum(-1)
     trajectory = ((mix_nll + position) * eff_w).sum() / eff_w.sum().clamp_min(1)
     # Encourage temporal consistency of mode selection within segments.
     if mode_logits.size(1) > 1:
         mode_smooth = (mode_logits[:, 1:] - mode_logits[:, :-1]).square().mean(-1)
-        smooth_w = eff_w[:, 1:] * valid[:, 1:].float()
+        smooth_w = eff_w[:, 1:] * (~starts[:, 1:]).float()
         trajectory = trajectory + 0.05 * (mode_smooth * smooth_w).sum() / smooth_w.sum().clamp_min(1)
 
     # Jump kinematics evaluated on the posterior-responsible mode trajectory.
-    delta_q = features[..., 5:13].reshape(y.size(0), y.size(1), 4, 2)
-    ref_step = torch.cat((delta_q[:, :, :1], delta_q.diff(dim=2)), dim=2).flatten(1, 2)[:, 1:]
-    dt = (features[..., 0] * 16).repeat_interleave(4, 1)[:, 1:]
+    dt = sub_ms.repeat_interleave(4, 1)[:, 1:]
     rate = (8 / dt.clamp_min(2)).unsqueeze(-1)
-    dp_true = ref_step + y.flatten(1, 2).diff(dim=1)
     vq = dp_true * rate
 
     jump = (features[..., SLIDER_START] == 0) & (w > 0)
-    links = valid[:, 1:] & jump[:, :-1] & jump[:, 1:]
+    links = valid[:, 1:] & (w[:, :-1] > 0) & jump[:, 1:]
+    switched = links & starts[:, 1:]
+    # At a mode change the outgoing velocity starts at the incoming landing, not
+    # the outgoing expert's hypothetical position on the previous segment.
+    incoming = (means[:, :-1, :, -1].detach() * resp[:, :-1, :, None]).sum(2)
     v_weights = (eff_w * jump).repeat_interleave(4, 1)[:, 1:]
     v_weights[:, 3::4] *= links
     v_denom = v_weights.sum().clamp_min(1)
     a_weights = v_weights[:, 1:] * (v_weights[:, :-1] > 0)
+    a_weights[:, 2::4] *= ~switched
     a_denom = a_weights.sum().clamp_min(1)
+    # 0.04 R per 8 ms corresponds to 5 R/s. Preserve slow movement near a click.
+    target_speed = vq.norm(dim=-1)
+    log_speed = torch.log1p(target_speed / .04)
+    pause_w = v_weights * (.04 / (.04 + target_speed))
+    pause_loss = means.new_zeros(())
 
     resp_sub = resp.repeat_interleave(4, 1)[:, 1:]  # [B, T*4-1, K]
     vel_loss = means.new_zeros(())
@@ -258,12 +377,18 @@ def loss(params, y, w, velocity, notes, features, *, eff_w=None):
     acc_loss = means.new_zeros(())
     for k in range(NUM_MODES):
         dp_pred = ref_step + means[:, :, k].flatten(1, 2).diff(dim=1)
+        outgoing = ref_step[:, 3::4] + means[:, 1:, k, 0] - incoming
+        dp_pred[:, 3::4] = torch.where(switched[..., None], outgoing, dp_pred[:, 3::4])
         vp = dp_pred * rate
         rk = resp_sub[..., k]
         vel_loss = vel_loss + (F.smooth_l1_loss(vp, vq, beta=0.25, reduction="none").mean(-1) * rk * v_weights).sum()
-        spd_loss = spd_loss + (F.smooth_l1_loss(vp.norm(dim=-1), vq.norm(dim=-1), beta=0.2, reduction="none") * rk * v_weights).sum()
+        speed = vp.norm(dim=-1)
+        spd_loss = spd_loss + (F.smooth_l1_loss(speed, target_speed, beta=0.2, reduction="none") * rk * v_weights).sum()
+        pause = F.smooth_l1_loss(torch.log1p(speed / .04), log_speed, beta=.3, reduction="none")
+        pause_loss = pause_loss + (pause * rk * pause_w).sum()
         acc_loss = acc_loss + (F.smooth_l1_loss(vp.diff(dim=1), vq.diff(dim=1), beta=0.25, reduction="none").mean(-1) * rk[:, 1:] * a_weights).sum()
     trajectory = trajectory + 0.35 * vel_loss / v_denom + 0.35 * spd_loss / v_denom + 0.2 * acc_loss / a_denom
+    trajectory = trajectory + .15 * pause_loss / pause_w.sum().clamp_min(1)
 
     mask = notes & (w > 0)
     mu, std, corr = landing_params(landing[mask])

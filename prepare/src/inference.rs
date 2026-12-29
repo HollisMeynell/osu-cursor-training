@@ -64,6 +64,78 @@ fn silu(v: f32) -> f32 {
     v / (1. + (-v).exp())
 }
 
+fn smooth_sliders(steps: &[Step], radius: f64, path: &mut [Labels], drift: &[Labels]) {
+    for (i, step) in steps.iter().enumerate().skip(1) {
+        let s = step.slider;
+        let repeat = s[2] >= 3. && step.context[10] < 1.6;
+        let single = s[2] == 1. && s[1] > 0.12;
+        if s[0] == 0. || s[3] != 0. || !(repeat || single) {
+            continue;
+        }
+        let duration = f64::from(s[1]) * 1000.;
+        let width = if repeat { (duration / f64::from(s[2])).min(100.) } else { (duration * 0.14).min(56.) };
+        let end = steps.partition_point(|v| v.points[3].time < step.start + duration - 0.01);
+        if width <= 0. || end >= steps.len() || steps[end].slider[4] != 1.
+            || steps[i..end].iter().any(|v| v.context[0] != 0. || v.context[1] != 0.) {
+            continue;
+        }
+        let time = |k: usize| steps[k / 4].points[k % 4].time;
+        let first = i * 4 - 1;
+        let last = end * 4 + 3;
+        let mid = (first + last) / 2;
+        let mut bias = drift[mid / 4][mid % 4].map(|x| 6. * x);
+        let gain = ((s[1] - 0.12) / 0.33).clamp(0., 1.) / (bias[0].hypot(bias[1]) / 0.65).max(1.);
+        bias = bias.map(|v| if single { v * gain } else { 0. });
+        let origin = steps[i - 1].points[3].q;
+        let mut times = Vec::with_capacity(last - first + 1);
+        let mut positions = Vec::with_capacity(last - first + 1);
+        for k in first..=last {
+            let q = steps[k / 4].points[k % 4].q;
+            let p = path[k / 4][k % 4];
+            let xy = [p[0] + ((q.x - origin.x) / radius) as f32,
+                      p[1] + ((q.y - origin.y) / radius) as f32];
+            positions.push(xy);
+            times.push(time(k));
+        }
+        let strength = if repeat { ((1.6 - step.context[10]) / 0.5).clamp(0., 1.) } else { 0.7 };
+        let (lo, hi) = if repeat {
+            let lo = times.partition_point(|&v| v < times[0] + (width * 0.5).min(40.));
+            let exit_ms = (width * 0.75).min(60.) * f64::from((1. - step.context[8] / 4.).clamp(0., 1.));
+            let hi = times.partition_point(|&v| v <= time(last) - exit_ms);
+            (lo, hi)
+        } else {
+            (0, times.len())
+        };
+        if lo >= hi {
+            continue;
+        }
+        for (j, &t) in times.iter().enumerate() {
+            let left = times.partition_point(|&v| v < t - width + 0.001).clamp(lo, hi - 1);
+            let right = times.partition_point(|&v| v < t + width + 0.001).clamp(lo + 1, hi);
+            let mut delta = [0f32; 2];
+            let mut total = 0.;
+            for n in left..right {
+                let u = ((times[n] - t) / width) as f32;
+                let w = if repeat { 1. } else { (1. - u * u).max(0.).powi(2) };
+                total += w;
+                for d in 0..2 {
+                    delta[d] += w * (positions[n][d] - positions[j][d]);
+                }
+            }
+            let delta = delta.map(|v| v / total.max(1.));
+            let edge_ms = (t - times[0]).min(time(last) - t);
+            let edge = (edge_ms / width).clamp(0., 1.) as f32;
+            let ramp = (edge_ms / (0.4 * duration).min(180.)).clamp(0., 1.) as f32;
+            let follow = delta[0].hypot(delta[1]);
+            let blend = strength * edge * edge * (3. - 2. * edge) * (1. - (follow / 0.55).powi(4)).clamp(0., 1.);
+            let k = first + j;
+            for d in 0..2 {
+                path[k / 4][k % 4][d] += blend * delta[d] + ramp * ramp * (3. - 2. * ramp) * bias[d];
+            }
+        }
+    }
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in bytes {
@@ -202,7 +274,7 @@ impl Model {
         Ok(Self {
             step_ms: ms.into(),
             temperature: 0.15,
-            landing_strength: 0.5,
+            landing_strength: 1.,
             noise_ms: 80.,
             slider_encoder,
             conv_in,
@@ -267,6 +339,9 @@ impl Model {
     }
 
     pub fn predict(&mut self, steps: &[Step], radius: f64, preempt: f64, notes: &[f64]) -> Vec<Labels> {
+        if steps.is_empty() {
+            return Vec::new();
+        }
         let raw: Vec<_> = steps
             .iter()
             .map(|s| {
@@ -292,7 +367,8 @@ impl Model {
         let mut bounds = vec![0usize];
         for &t in notes {
             let k = steps.partition_point(|s| s.points[3].time < t - 0.01);
-            if k + 1 < t_len && k + 1 > *bounds.last().unwrap() {
+            if k + 1 < t_len && k + 1 > *bounds.last().unwrap()
+                && steps[k].points.iter().any(|p| (p.time - t).abs() <= 0.01) {
                 bounds.push(k + 1);
             }
         }
@@ -300,19 +376,12 @@ impl Model {
             bounds.push(t_len);
         }
         let mut chosen: Vec<Labels> = vec![[[0f32; 2]; 4]; t_len];
-        let mut prev_mode: Option<usize> = None;
-        let mut prev_seg_end_q: Option<crate::alignment::Vec2> = None;
         for seg in bounds.windows(2) {
             let (seg_a, seg_b) = (seg[0], seg[1]);
             if seg_a >= seg_b {
                 continue;
             }
-            let seg_end_q = steps[seg_b - 1].points[3].q;
-            let is_stack_seg = prev_seg_end_q
-                .is_some_and(|pq| seg_end_q.dist(pq) / radius <= 0.35);
-            let mode = if is_stack_seg && let Some(pm) = prev_mode {
-                pm
-            } else {
+            let mode = {
                 let mut avg = [0f32; NUM_MODES];
                 for y in &outputs[seg_a..seg_b] {
                     for m in 0..NUM_MODES {
@@ -348,8 +417,6 @@ impl Model {
                     picked
                 }
             };
-            prev_mode = Some(mode);
-            prev_seg_end_q = Some(seg_end_q);
             for i in seg_a..seg_b {
                 let y = &outputs[i];
                 for j in 0..4 {
@@ -358,6 +425,7 @@ impl Model {
             }
         }
         let mut z = [0f32; 2];
+        let mut drift = vec![[[0.; 2]; 4]; t_len];
         // Apply optional drift before anchoring so it cannot move a sampled landing.
         // Gate OU drift by reference motion speed so stacked/stationary notes stay steady.
         if self.temperature > 0. {
@@ -380,16 +448,17 @@ impl Model {
                     let scale = raw_s.max(0.) + (-raw_s.abs()).exp().ln_1p() + 0.01;
                     for (d, e) in [angle.cos(), angle.sin()].into_iter().enumerate() {
                         z[d] = r * z[d] + (1. - r * r).sqrt() * (mag * e) as f32;
-                        c[j][d] += self.temperature * motion_gate * scale * z[d];
+                        drift[i][j][d] = self.temperature * scale * z[d];
+                        c[j][d] += motion_gate * drift[i][j][d];
                     }
                 }
             }
         }
         // Sample in radius units. Step::restore applies the actual CS radius once.
-        // Correlate landing noise across closely stacked notes so stationary stacks don't jitter.
         let mut anchors = vec![(steps[0].start, [0f32; 2])];
+        let mut stacks = Vec::new();
         if self.landing_strength > 0. {
-            let mut prev_note: Option<(crate::alignment::Vec2, [f32; 2])> = None;
+            let mut prev_note: Option<(usize, crate::alignment::Vec2, [f32; 2])> = None;
             for &t in notes {
                 if t <= anchors.last().unwrap().0 {
                     continue;
@@ -406,34 +475,31 @@ impl Model {
                 let x = mag * angle.cos() as f32;
                 let fresh = [x, corr * x + (1. - corr * corr).sqrt() * mag * angle.sin() as f32];
                 let pos = step.points[j].q;
-                let noise = if let Some((prev_pos, prev_noise)) = prev_note {
-                    let dist_r = (pos.dist(prev_pos) / radius) as f32;
-                    let rho_stack = if dist_r <= 0.35 {
-                        1.0
-                    } else {
-                        (-(dist_r - 0.35) / 0.5).exp()
-                    };
-                    let s = (1. - rho_stack * rho_stack).max(0.).sqrt();
-                    [
-                        rho_stack * prev_noise[0] + s * fresh[0],
-                        rho_stack * prev_noise[1] + s * fresh[1],
-                    ]
-                } else {
-                    fresh
-                };
-                prev_note = Some((pos, noise));
-                anchors.push((
-                    t,
-                    std::array::from_fn(|d| {
-                        let v = head[d + 2];
-                        let scale = v.max(0.) + (-v.abs()).exp().ln_1p() + 0.01;
-                        head[d] + self.landing_strength * scale * noise[d] - chosen[k][j][d]
-                    }),
-                ));
+                let mut target: [f32; 2] = std::array::from_fn(|d| {
+                    let v = head[d + 2];
+                    let scale = v.max(0.) + (-v.abs()).exp().ln_1p() + 0.01;
+                    head[d] + self.landing_strength * scale * fresh[d]
+                });
+                if let Some((prev_idx, prev, offset)) = prev_note {
+                    let gap = (t - anchors.last().unwrap().0) as f32;
+                    let dist = (pos.dist(prev) / radius) as f32;
+                    if gap < 250. && dist < 0.35 && steps[prev_idx / 4 + 1..k + 1].iter().all(|v| v.slider[0] == 0.) {
+                        let held = [offset[0] + ((prev.x - pos.x) / radius) as f32,
+                                    offset[1] + ((prev.y - pos.y) / radius) as f32];
+                        let carry = (1. - dist / 0.35).clamp(0., 1.) * ((250. - gap) / 100.).clamp(0., 1.)
+                            * ((0.85 - held[0].hypot(held[1])) / 0.45).clamp(0., 1.);
+                        stacks.push((prev_idx, k * 4 + j, carry));
+                        for d in 0..2 {
+                            target[d] += carry * (held[d] - target[d]);
+                        }
+                    }
+                }
+                prev_note = Some((k * 4 + j, pos, target));
+                anchors.push((t, std::array::from_fn(|d| target[d] - chosen[k][j][d])));
             }
         }
         let mut a = 0;
-        chosen
+        let mut path: Vec<Labels> = chosen
             .into_iter()
             .enumerate()
             .map(|(i, c)| {
@@ -454,7 +520,27 @@ impl Model {
                     pos
                 })
             })
-            .collect()
+            .collect();
+        for (a, b, carry) in stacks {
+            let start = &steps[a / 4].points[a % 4];
+            let end = &steps[b / 4].points[b % 4];
+            let left = path[a / 4][a % 4];
+            let right = path[b / 4][b % 4];
+            for k in a + 1..b {
+                let p = &steps[k / 4].points[k % 4];
+                let u = ((p.time - start.time) / (end.time - start.time)) as f32;
+                let blend = u * u * (3. - 2. * u);
+                let q = [(start.q.x, end.q.x, p.q.x), (start.q.y, end.q.y, p.q.y)];
+                for (d, (x, y, v)) in q.into_iter().enumerate() {
+                    let chord = left[d] + blend * (right[d] - left[d])
+                        + ((x - v + f64::from(blend) * (y - x)) / radius) as f32;
+                    let value = &mut path[k / 4][k % 4][d];
+                    *value += carry * (chord - *value);
+                }
+            }
+        }
+        smooth_sliders(steps, radius, &mut path, &drift);
+        path
     }
 }
 

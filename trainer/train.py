@@ -168,6 +168,14 @@ def slider_loss(net, x, y, groups):
         progress = features[..., SLIDER_START + 4] * features[..., SLIDER_START + 2]
         knots = ((progress - progress.round()).abs() < 1e-4) & mask[:, 3::4]
         dist_q = distance(dq).log1p()
+        elapsed = dt.cumsum(1)
+        duration = (dt * mask).sum(1, keepdim=True)
+        interior = mask & (elapsed > 40) & (elapsed < duration - 60)
+        spans = features[:, 0, SLIDER_START + 2]
+        ball_range_r = features[:, 0, CTX_START + 10]
+        buzz = (spans >= 3) & (ball_range_r <= 1.6)
+        true_speed = torch.log1p(vq.norm(dim=-1) / .08)
+        true_offset = target.flatten(1, 2).norm(dim=-1)
 
         # Evaluate each trajectory mode independently so compact stationary sliders
         # and tracking sliders don't collapse into a half-moving average.
@@ -182,15 +190,19 @@ def slider_loss(net, x, y, groups):
             turns = average(error(vp.diff(dim=1), vq.diff(dim=1)), mask[:, 1:])
             travel = (distance(dp).log1p() - dist_q).abs()
             endpoints = average(error(pred_k[:, :, -1], target[:, :, -1]), knots)
-            per_mode.append(position + .5 * speed + .25 * turns + .25 * travel + .5 * endpoints)
+            # Match observed movement, including active tracking on short repeats.
+            motion = nn.functional.smooth_l1_loss(torch.log1p(vp.norm(dim=-1) / .08),
+                                                  true_speed, beta=.3, reduction='none')
+            offset = nn.functional.smooth_l1_loss(pred_k.flatten(1, 2).norm(dim=-1),
+                                                  true_offset, beta=.2, reduction='none')
+            body = average(motion, interior) * (.2 + .6 * buzz.float()) + .3 * average(offset, interior)
+            per_mode.append(position + .5 * speed + .25 * turns + .25 * travel + .5 * endpoints + body)
         per_mode = torch.stack(per_mode, dim=-1)  # [B_s, K]
         avg_logits = (mode_logits * step_mask.unsqueeze(-1)).sum(1) / step_mask.sum(1, keepdim=True).clamp_min(1)
         log_pi = nn.functional.log_softmax(avg_logits, dim=-1)
-        resp = nn.functional.softmax((log_pi - per_mode).detach(), dim=-1)
-        per_slider = (resp * per_mode).sum(-1)
+        per_slider = -torch.logsumexp(log_pi - per_mode, dim=-1)
 
         # Upweight fast tech sliders and compact buzz sliders.
-        ball_range_r = features[:, 0, CTX_START + 10]
         slider_speed = features[:, 0, CTX_START + 11]
         sw = (1.0
               + 0.6 * ((slider_speed - 1.2) / 2.0).clamp(0.0, 2.0)
