@@ -139,7 +139,7 @@ def slider_loss(net, x, y, groups):
         valid = (idx >= 0) & (idx < x.size(1))
         idx = idx.clamp(0, x.size(1) - 1)
         window = x[lane[:, None], idx] * valid.unsqueeze(-1)
-        pred = net(window, start=HALO, length=width, mean_only=True)
+        means, _, _, mode_logits, _ = net(window, start=HALO, length=width)
         target = y[lane[:, None], idx[:, HALO:HALO + width]]
         features = window[:, HALO:HALO + width]
         # Reconstruct positions relative to the head in circle radii.
@@ -149,11 +149,12 @@ def slider_loss(net, x, y, groups):
         head = y[lane, first - 1, -1:]
         def path(residual):
             return torch.cat((head, (ref + residual).flatten(1, 2)), 1)
-        p, q = path(pred), path(target)
+        q = path(target)
         mask = torch.arange(width * 4) < (length * 4)[:, None]
+        step_mask = torch.arange(width) < length[:, None]
         dt = (features[..., 0] * 16).repeat_interleave(4, 1).clamp_min(1.)
-        dp, dq = p.diff(dim=1), q.diff(dim=1)
-        vp, vq = (d * (16 / dt).unsqueeze(-1) for d in (dp, dq))
+        dq = q.diff(dim=1)
+        vq = dq * (16 / dt).unsqueeze(-1)
 
         def error(a, b):
             return nn.functional.smooth_l1_loss(a, b, reduction="none", beta=.2).mean(-1)
@@ -164,13 +165,29 @@ def slider_loss(net, x, y, groups):
         def distance(d):
             return (d.norm(dim=-1) * mask).sum(1)
 
-        position = average(error(p[:, 1:], q[:, 1:]), mask)
-        speed = average(error(vp, vq), mask)
-        turns = average(error(vp.diff(dim=1), vq.diff(dim=1)), mask[:, 1:])
-        travel = (distance(dp).log1p() - distance(dq).log1p()).abs()
         progress = features[..., SLIDER_START + 4] * features[..., SLIDER_START + 2]
         knots = ((progress - progress.round()).abs() < 1e-4) & mask[:, 3::4]
-        endpoints = average(error(pred[:, :, -1], target[:, :, -1]), knots)
+        dist_q = distance(dq).log1p()
+
+        # Evaluate each trajectory mode independently so compact stationary sliders
+        # and tracking sliders don't collapse into a half-moving average.
+        per_mode = []
+        for k in range(means.size(2)):
+            pred_k = means[:, :, k]
+            p = path(pred_k)
+            dp = p.diff(dim=1)
+            vp = dp * (16 / dt).unsqueeze(-1)
+            position = average(error(p[:, 1:], q[:, 1:]), mask)
+            speed = average(error(vp, vq), mask)
+            turns = average(error(vp.diff(dim=1), vq.diff(dim=1)), mask[:, 1:])
+            travel = (distance(dp).log1p() - dist_q).abs()
+            endpoints = average(error(pred_k[:, :, -1], target[:, :, -1]), knots)
+            per_mode.append(position + .5 * speed + .25 * turns + .25 * travel + .5 * endpoints)
+        per_mode = torch.stack(per_mode, dim=-1)  # [B_s, K]
+        avg_logits = (mode_logits * step_mask.unsqueeze(-1)).sum(1) / step_mask.sum(1, keepdim=True).clamp_min(1)
+        log_pi = nn.functional.log_softmax(avg_logits, dim=-1)
+        resp = nn.functional.softmax((log_pi - per_mode).detach(), dim=-1)
+        per_slider = (resp * per_mode).sum(-1)
 
         # Upweight fast tech sliders and compact buzz sliders.
         ball_range_r = features[:, 0, CTX_START + 10]
@@ -178,7 +195,6 @@ def slider_loss(net, x, y, groups):
         sw = (1.0
               + 0.6 * ((slider_speed - 1.2) / 2.0).clamp(0.0, 2.0)
               + ((ball_range_r > 0.0) & (ball_range_r <= 2.2)).float())
-        per_slider = position + .5 * speed + .25 * turns + .25 * travel + .5 * endpoints
         total = total + (per_slider * sw).sum()
         weight_sum = weight_sum + sw.sum()
     return total / weight_sum.clamp_min(1.)

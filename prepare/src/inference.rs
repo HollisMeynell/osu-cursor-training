@@ -348,9 +348,16 @@ impl Model {
         }
         let mut z = [0f32; 2];
         // Apply optional drift before anchoring so it cannot move a sampled landing.
+        // Gate OU drift by reference motion speed so stacked/stationary notes stay steady.
         if self.temperature > 0. {
+            let mut prev_q = steps[0].points[0].q;
             for (i, (y, c)) in outputs.iter().zip(chosen.iter_mut()).enumerate() {
+                let dt_sub = (raw[i][0] / 4.).max(1.);
                 for j in 0..4 {
+                    let q = steps[i].points[j].q;
+                    let speed_r = (q.dist(prev_q) / radius) as f32 / (dt_sub / 100.);
+                    let motion_gate = (speed_r / 0.5).clamp(0., 1.);
+                    prev_q = q;
                     let r = if i == 0 && j == 0 {
                         0.
                     } else {
@@ -362,14 +369,16 @@ impl Model {
                     let scale = raw_s.max(0.) + (-raw_s.abs()).exp().ln_1p() + 0.01;
                     for (d, e) in [angle.cos(), angle.sin()].into_iter().enumerate() {
                         z[d] = r * z[d] + (1. - r * r).sqrt() * (mag * e) as f32;
-                        c[j][d] += self.temperature * scale * z[d];
+                        c[j][d] += self.temperature * motion_gate * scale * z[d];
                     }
                 }
             }
         }
         // Sample in radius units. Step::restore applies the actual CS radius once.
+        // Correlate landing noise across closely stacked notes so stationary stacks don't jitter.
         let mut anchors = vec![(steps[0].start, [0f32; 2])];
         if self.landing_strength > 0. {
+            let mut prev_note: Option<(crate::alignment::Vec2, [f32; 2])> = None;
             for &t in notes {
                 if t <= anchors.last().unwrap().0 {
                     continue;
@@ -384,7 +393,20 @@ impl Model {
                 let mag = (-2. * self.uniform().ln()).sqrt() as f32;
                 let angle = std::f64::consts::TAU * self.uniform();
                 let x = mag * angle.cos() as f32;
-                let noise = [x, corr * x + (1. - corr * corr).sqrt() * mag * angle.sin() as f32];
+                let fresh = [x, corr * x + (1. - corr * corr).sqrt() * mag * angle.sin() as f32];
+                let pos = step.points[j].q;
+                let noise = if let Some((prev_pos, prev_noise)) = prev_note {
+                    let dist_r = (pos.dist(prev_pos) / radius) as f32;
+                    let rho_stack = (-dist_r / 0.5).exp();
+                    let s = (1. - rho_stack * rho_stack).max(0.).sqrt();
+                    [
+                        rho_stack * prev_noise[0] + s * fresh[0],
+                        rho_stack * prev_noise[1] + s * fresh[1],
+                    ]
+                } else {
+                    fresh
+                };
+                prev_note = Some((pos, noise));
                 anchors.push((
                     t,
                     std::array::from_fn(|d| {

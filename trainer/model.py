@@ -110,11 +110,19 @@ class ResidualTrajectoryModel(nn.Module):
                 chosen[b, seg_a:seg_b] = means[b, seg_a:seg_b, k]
         mean = chosen
 
+        q = features[..., 3:27].reshape(*features.shape[:2], 4, 6)[..., :2]
+        radius = features[..., 1:2].unsqueeze(2)
         if temperature == 0:
             residual = mean
         else:
             # Four equally spaced points per variable-duration step.
-            dt = features[..., :1] / mean.size(2)
+            # Gate OU drift by reference motion speed so stacked/stationary notes stay steady.
+            dt = (features[..., :1] / mean.size(2)).clamp_min(1.0)
+            q_flat = q.flatten(1, 2)
+            q_prev = torch.cat((q_flat[:, :1], q_flat[:, :-1]), 1)
+            dq_r = (q_flat - q_prev).norm(dim=-1) / features[..., 1].repeat_interleave(4, 1).clamp_min(1.0)
+            speed_r = dq_r / (dt.repeat_interleave(4, 1).squeeze(-1) / 100.0)
+            motion_gate = (speed_r / 0.5).clamp(0.0, 1.0).reshape(b_size, t_len, 4, 1)
             rho = torch.exp(-dt / noise_ms).unsqueeze(2).expand_as(scale)
             eps = torch.randn(mean.shape, generator=rng, device=features.device)
             z = torch.zeros_like(mean[:, 0, 0])
@@ -123,7 +131,7 @@ class ResidualTrajectoryModel(nn.Module):
                                           eps.flatten(1, 2).unbind(1))):
                 z = r * z + (1 - r.square()).sqrt() * e if i else e
                 samples.append(z)
-            residual = mean + temperature * scale * torch.stack(samples, 1).reshape_as(mean)
+            residual = mean + temperature * motion_gate * scale * torch.stack(samples, 1).reshape_as(mean)
         if landing_strength and note_indices is not None:
             rng_l = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
             offsets = torch.zeros_like(mean).flatten(1, 2)
@@ -136,7 +144,16 @@ class ResidualTrajectoryModel(nn.Module):
                 draws = torch.randn((idx.numel(), 2), generator=rng_l, device=mean.device, dtype=mean.dtype)
                 mu, std, corr = landing_params(landing[b, idx // 4])
                 dx, dy = draws.unbind(-1)
-                noise = torch.stack((dx, corr * dx + (1 - corr.square()).sqrt() * dy), -1)
+                fresh = torch.stack((dx, corr * dx + (1 - corr.square()).sqrt() * dy), -1)
+                # Correlate landing noise across closely stacked notes so stationary stacks don't jitter.
+                note_q = q[b].flatten(0, 1)[idx]
+                note_r = features[b, idx // 4, 1].clamp_min(1.0)
+                noise = fresh.clone()
+                for n_i in range(1, idx.numel()):
+                    dist_r = (note_q[n_i] - note_q[n_i - 1]).norm() / note_r[n_i]
+                    rho_stack = torch.exp(-dist_r / 0.5)
+                    s = (1 - rho_stack.square()).clamp_min(0.0).sqrt()
+                    noise[n_i] = rho_stack * noise[n_i - 1] + s * fresh[n_i]
                 target = mu + landing_strength * std * noise
                 values = F.pad(target - residual[b].flatten(0, 1)[idx], (0, 0, 1, 0))
                 right = torch.searchsorted(knots, times).clamp(1, idx.numel())
@@ -145,8 +162,7 @@ class ResidualTrajectoryModel(nn.Module):
                 blend = (u.square() * (3 - 2 * u)).to(mean.dtype).unsqueeze(-1)
                 offsets[b] = torch.lerp(values[left], values[right], blend)
             residual = residual + offsets.reshape_as(mean)
-        q = features[..., 3:27].reshape(*features.shape[:2], 4, 6)[..., :2]
-        return q + features[..., 1:2].unsqueeze(2) * residual
+        return q + radius * residual
 
 
 def landing_params(raw):
