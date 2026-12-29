@@ -1,6 +1,8 @@
 //! Offline multi-scale dilated Conv1d + Bidirectional GRU. Tensor order matches trainer/export.py.
 use crate::trajectory::{Labels, Step};
 
+mod motion;
+
 const RAW_DIM: usize = 63;
 const F: usize = 65;
 const H: usize = 128;
@@ -47,7 +49,9 @@ impl GruCell {
 pub struct Model {
     pub step_ms: f64,
     pub temperature: f32,
+    pub mode_strength: f32,
     pub landing_strength: f32,
+    pub landing_temperature: Option<f32>,
     pub noise_ms: f32,
     slider_encoder: Linear,
     conv_in: Linear,
@@ -73,9 +77,10 @@ fn smooth_sliders(steps: &[Step], radius: f64, path: &mut [Labels], drift: &[Lab
             continue;
         }
         let duration = f64::from(s[1]) * 1000.;
-        let width = if repeat { (duration / f64::from(s[2])).min(100.) } else { (duration * 0.14).min(56.) };
+        // Average complete back-and-forth cycles on compact buzz sliders.
+        let span = duration / f64::from(s[2]);
         let end = steps.partition_point(|v| v.points[3].time < step.start + duration - 0.01);
-        if width <= 0. || end >= steps.len() || steps[end].slider[4] != 1.
+        if duration <= 0. || end >= steps.len() || steps[end].slider[4] != 1.
             || steps[i..end].iter().any(|v| v.context[0] != 0. || v.context[1] != 0.) {
             continue;
         }
@@ -97,11 +102,25 @@ fn smooth_sliders(steps: &[Step], radius: f64, path: &mut [Labels], drift: &[Lab
             positions.push(xy);
             times.push(time(k));
         }
+        // Detect actual oscillation, excluding the approach and the exit. A
+        // short span alone does not imply that the cursor needs a strong filter.
+        let buzz = if repeat && s[2] >= 4. && span <= 100. && step.context[10] <= 1.4 {
+            let a = times.partition_point(|&t| t < times[0] + (span * 0.5).min(40.) - 0.001);
+            let b = times.partition_point(|&t| t <= times[0] + duration - span + 0.001);
+            let dist = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+            b > a + 2 && positions[a..b].windows(2).map(|w| dist(w[0], w[1])).sum::<f32>()
+                - dist(positions[a], positions[b - 1]) > 0.5 * duration as f32 / 100.
+        } else {
+            false
+        };
+        let width = if buzz { 2. * span } else if repeat { span.min(100.) } else { (duration * 0.14).min(56.) };
         let strength = if repeat { ((1.6 - step.context[10]) / 0.5).clamp(0., 1.) } else { 0.7 };
         let (lo, hi) = if repeat {
-            let lo = times.partition_point(|&v| v < times[0] + (width * 0.5).min(40.));
-            let exit_ms = (width * 0.75).min(60.) * f64::from((1. - step.context[8] / 4.).clamp(0., 1.));
-            let hi = times.partition_point(|&v| v <= time(last) - exit_ms);
+            let lo = times.partition_point(|&v| v < times[0] + (width * 0.5).min(40.) - 0.001);
+            let exit_ms = if buzz { span } else {
+                (width * 0.75).min(60.) * f64::from((1. - step.context[8] / 4.).clamp(0., 1.))
+            };
+            let hi = times.partition_point(|&v| v <= time(last) - exit_ms + 0.001);
             (lo, hi)
         } else {
             (0, times.len())
@@ -116,7 +135,7 @@ fn smooth_sliders(steps: &[Step], radius: f64, path: &mut [Labels], drift: &[Lab
             let mut total = 0.;
             for n in left..right {
                 let u = ((times[n] - t) / width) as f32;
-                let w = if repeat { 1. } else { (1. - u * u).max(0.).powi(2) };
+                let w = if buzz { (1. - u.abs()).max(0.) } else if repeat { 1. } else { (1. - u * u).max(0.).powi(2) };
                 total += w;
                 for d in 0..2 {
                     delta[d] += w * (positions[n][d] - positions[j][d]);
@@ -127,10 +146,17 @@ fn smooth_sliders(steps: &[Step], radius: f64, path: &mut [Labels], drift: &[Lab
             let edge = (edge_ms / width).clamp(0., 1.) as f32;
             let ramp = (edge_ms / (0.4 * duration).min(180.)).clamp(0., 1.) as f32;
             let follow = delta[0].hypot(delta[1]);
-            let blend = strength * edge * edge * (3. - 2. * edge) * (1. - (follow / 0.55).powi(4)).clamp(0., 1.);
+            let gain = if buzz { 1. } else { strength * (1. - (follow / 0.55).powi(4)).clamp(0., 1.) };
+            let blend = gain * edge * edge * (3. - 2. * edge);
             let k = first + j;
             for d in 0..2 {
-                path[k / 4][k % 4][d] += blend * delta[d] + ramp * ramp * (3. - 2. * ramp) * bias[d];
+                let mut correction = blend * delta[d];
+                if buzz {
+                    // Crossfade from the actual endpoints, not the oscillating raw path.
+                    let endpoint = if j * 2 < times.len() { positions[0] } else { positions[positions.len() - 1] };
+                    correction += (1. - blend) * (endpoint[d] - positions[j][d]);
+                }
+                path[k / 4][k % 4][d] += correction + ramp * ramp * (3. - 2. * ramp) * bias[d];
             }
         }
     }
@@ -273,8 +299,10 @@ impl Model {
         };
         Ok(Self {
             step_ms: ms.into(),
-            temperature: 0.15,
+            temperature: 0.,
+            mode_strength: 0.,
             landing_strength: 1.,
+            landing_temperature: None,
             noise_ms: 80.,
             slider_encoder,
             conv_in,
@@ -376,6 +404,7 @@ impl Model {
             bounds.push(t_len);
         }
         let mut chosen: Vec<Labels> = vec![[[0f32; 2]; 4]; t_len];
+        let mut modes = vec![0usize; t_len];
         for seg in bounds.windows(2) {
             let (seg_a, seg_b) = (seg[0], seg[1]);
             if seg_a >= seg_b {
@@ -392,7 +421,8 @@ impl Model {
                 for v in &mut avg {
                     *v *= inv;
                 }
-                if self.temperature == 0. {
+                let mode_temp = self.temperature * self.mode_strength;
+                if mode_temp == 0. {
                     avg.iter()
                         .enumerate()
                         .max_by(|a, b| a.1.total_cmp(b.1))
@@ -402,7 +432,7 @@ impl Model {
                     let mut probs = [0f64; NUM_MODES];
                     let mut sum = 0.0;
                     for m in 0..NUM_MODES {
-                        probs[m] = f64::from((avg[m] - max_v).exp());
+                        probs[m] = f64::from(((avg[m] - max_v) / mode_temp).exp());
                         sum += probs[m];
                     }
                     let mut u = self.uniform() * sum;
@@ -417,6 +447,7 @@ impl Model {
                     picked
                 }
             };
+            modes[seg_a..seg_b].fill(mode);
             for i in seg_a..seg_b {
                 let y = &outputs[i];
                 for j in 0..4 {
@@ -457,8 +488,10 @@ impl Model {
         // Sample in radius units. Step::restore applies the actual CS radius once.
         let mut anchors = vec![(steps[0].start, [0f32; 2])];
         let mut stacks = Vec::new();
-        if self.landing_strength > 0. {
+        let mut heads = Vec::with_capacity(notes.len());
+        {
             let mut prev_note: Option<(usize, crate::alignment::Vec2, [f32; 2])> = None;
+            let mut latent = [0.; 2];
             for &t in notes {
                 if t <= anchors.last().unwrap().0 {
                     continue;
@@ -468,18 +501,26 @@ impl Model {
                 let Some(j) = step.points.iter().position(|p| (p.time - t).abs() <= 0.01) else {
                     continue;
                 };
+                heads.push(k * 4 + j);
                 let head = &outputs[k][OUT..];
-                let corr = 0.95 * head[4].tanh();
-                let mag = (-2. * self.uniform().ln()).sqrt() as f32;
-                let angle = std::f64::consts::TAU * self.uniform();
-                let x = mag * angle.cos() as f32;
-                let fresh = [x, corr * x + (1. - corr * corr).sqrt() * mag * angle.sin() as f32];
                 let pos = step.points[j].q;
-                let mut target: [f32; 2] = std::array::from_fn(|d| {
-                    let v = head[d + 2];
-                    let scale = v.max(0.) + (-v.abs()).exp().ln_1p() + 0.01;
-                    head[d] + self.landing_strength * scale * fresh[d]
-                });
+                let noise = self.landing_temperature.unwrap_or(self.temperature) * self.landing_strength;
+                let mut target = [head[0], head[1]];
+                if noise > 0. {
+                    let mag = (-2. * self.uniform().ln()).sqrt() as f32;
+                    let angle = std::f64::consts::TAU * self.uniform();
+                    let fresh = [mag * angle.cos() as f32, mag * angle.sin() as f32];
+                    let memory = if prev_note.is_some() {
+                        (-((t - anchors.last().unwrap().0) as f32) / self.noise_ms).exp()
+                    } else { 0. };
+                    for d in 0..2 {
+                        latent[d] = memory * latent[d] + (1. - memory * memory).sqrt() * fresh[d];
+                    }
+                    target = motion::sample_landing(head, noise, latent);
+                } else {
+                    let gain = 0.8 / target[0].hypot(target[1]).max(0.8);
+                    target = target.map(|v| v * gain);
+                }
                 if let Some((prev_idx, prev, offset)) = prev_note {
                     let gap = (t - anchors.last().unwrap().0) as f32;
                     let dist = (pos.dist(prev) / radius) as f32;
@@ -539,7 +580,32 @@ impl Model {
                 }
             }
         }
+        motion::bridge_modes(steps, radius, &mut path, &bounds, &modes, &outputs);
         smooth_sliders(steps, radius, &mut path, &drift);
+        motion::guide_sliders(steps, &mut path);
+        // Filter absolute positions at the actual knot times. Preserve note anchors.
+        let point = |k: usize| &steps[k / 4].points[k % 4];
+        let mut a = 1;
+        let mut prev = path[0][0];
+        for k in 1..t_len * 4 - 1 {
+            let (l, p, r) = (point(k - 1), point(k), point(k + 1));
+            let next = path[(k + 1) / 4][(k + 1) % 4];
+            let cur = &mut path[k / 4][k % 4];
+            let old = *cur;
+            while a < anchors.len() && anchors[a].0 < p.time - 0.01 {
+                a += 1;
+            }
+            if a == anchors.len() || anchors[a].0 > p.time + 0.01 {
+                let u = (p.time - l.time) / (r.time - l.time);
+                let q = l.q.add(r.q.sub(l.q).scale(u)).sub(p.q).scale(1. / radius);
+                for (d, offset) in [q.x, q.y].into_iter().enumerate() {
+                    let chord = prev[d] + u as f32 * (next[d] - prev[d]) + offset as f32;
+                    cur[d] += 0.5 * (chord - old[d]);
+                }
+            }
+            prev = old;
+        }
+        motion::retime_jumps(steps, radius, &mut path, &heads);
         path
     }
 }

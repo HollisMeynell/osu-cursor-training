@@ -290,7 +290,7 @@ if __name__ == "__main__":
     for folder in (fit, validation):
         if not (folder / "meta.json").is_file():
             parser.error(f"Missing prepared data at {folder}. Run just prepare first.")
-    train, dev = DatasetV2(fit), DatasetV2(validation)
+    train, dev = DatasetV2(fit, verify=False), DatasetV2(validation, verify=False)
     for ds in (train, dev):
         if not ds.meta.get("full"):
             raise ValueError(f"Expected full partition, got pilot data at {ds.root}")

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -24,12 +25,41 @@ def require(condition, message):
 
 
 class DatasetV2:
-    def __init__(self, root, frozen=None):
+    def __init__(self, root, frozen=None, *, verify=True):
         self.root = root = Path(root)
         frozen = Path(frozen) if frozen else root.parent / "frozen"
         meta = self.meta = json.loads((root / "meta.json").read_bytes())
         require(meta["schema"] == "cursor-v2.4" and meta["stride"] == 292,
                 "Non-uniform jump reference / context features missing. Run just prepare.")
+        n = meta["rows"]
+        require(n > 0 and (root / "steps.bin").stat().st_size == n * 292, "invalid file size")
+        self.rows = np.memmap(root / "steps.bin", dtype="<f4", mode="r", shape=(n, 73))
+        self.sequences = list(lines(root / "sequences.jsonl"))
+        if verify:
+            self._verify(frozen)
+        elif self.mask_path.is_file():
+            self.note_mask = np.load(self.mask_path, mmap_mode="r", allow_pickle=False)
+            require(self.note_mask.shape == (n,) and self.note_mask.dtype == np.bool_,
+                    "invalid note mask")
+        else:
+            print(f"{root}: building note mask from events (one-time cache)", flush=True)
+            self._mark_notes(self.events())
+            self.save_mask()
+
+    @property
+    def mask_path(self):
+        # Use the recorded hashes without rereading the payloads.
+        key = hashlib.sha256(json.dumps(self.meta["sha256"], sort_keys=True).encode()).hexdigest()
+        return self.root / f"notes-v1-{key}.npy"
+
+    def save_mask(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            tmp = Path(folder) / "notes.npy"
+            np.save(tmp, self.note_mask, allow_pickle=False)
+            tmp.replace(self.mask_path)
+
+    def _verify(self, frozen):
+        root, meta, n = self.root, self.meta, len(self.rows)
         for name in ("steps.bin", "events.jsonl", "sequences.jsonl", "rejected.jsonl"):
             require(digest(root / name) == meta["sha256"][name], f"hash mismatch {name}")
         summary = json.loads((frozen / "summary.json").read_bytes())
@@ -55,10 +85,6 @@ class DatasetV2:
         allowed = set(ids)
         require(len(allowed) == meta["scores"] and all(scores[s][0] == split for s in ids),
                 "invalid partition size or membership")
-        n = meta["rows"]
-        require(n > 0 and (root / "steps.bin").stat().st_size == n * 292, "invalid file size")
-        self.rows = np.memmap(root / "steps.bin", dtype="<f4", mode="r", shape=(n, 73))
-        self.sequences = list(lines(root / "sequences.jsonl"))
         cursor = positions = velocities = 0
         for seq in self.sequences:
             a, b = seq["first"], seq["stop"]
@@ -79,12 +105,37 @@ class DatasetV2:
             cursor = b
         require((cursor, positions, velocities) == (n, meta["positions"], meta["velocities"]),
                 "step totals differ")
-        # Rust writes each score contiguously. Bound memory to one score's objects.
+        self._mark_notes(self._checked_events(allowed))
+        for record in lines(root / "rejected.jsonl"):
+            require(record["score_id"] in allowed, "foreign rejection")
+
+    def _checked_events(self, allowed):
+        meta = self.meta
         seen, completed = set(), set()
         current = None
         total = 0
         arrivals = presses = 0
-        self.note_mask = np.zeros(n, dtype=bool)
+        for event in self.events():
+            sid, key = event["score_id"], event["object"]
+            if sid != current:
+                require(sid in allowed and sid not in completed, "foreign or repeated score")
+                completed.add(sid)
+                current = sid
+                seen.clear()
+            require(key not in seen, "duplicate event")
+            seen.add(key)
+            total += 1
+            require(event["valid"] == (event["arrival"] is not None), "invalid arrival mask")
+            arrivals += event["valid"]
+            presses += event["press"] is not None
+            yield event
+        require((total, arrivals, presses) == (meta["events"], meta["arrivals"], meta["presses"]),
+                "event totals differ")
+
+    def _mark_notes(self, events):
+        # Rust writes each score contiguously. Bound memory to one score's objects.
+        current = None
+        self.note_mask = np.zeros(len(self.rows), dtype=bool)
         ranges = {}
         for seq in self.sequences:
             ranges.setdefault(seq["score_id"], []).append(seq)
@@ -101,27 +152,13 @@ class DatasetV2:
                 self.note_mask[a + idx[np.abs(ends[idx] - times) <= .01]] = True
             heads.clear()
 
-        for event in self.events():
-            sid, key = event["score_id"], event["object"]
-            if sid != current:
+        for event in events:
+            if event["score_id"] != current:
                 mark_heads(current)
-                require(sid in allowed and sid not in completed, "foreign or repeated score")
-                completed.add(sid)
-                current = sid
-                seen.clear()
-            require(key not in seen, "duplicate event")
-            seen.add(key)
+                current = event["score_id"]
             if event["kind"] in ("Circle", "Slider") and event.get("at") is not None:
                 heads.append(event["time"])
-            total += 1
-            require(event["valid"] == (event["arrival"] is not None), "invalid arrival mask")
-            arrivals += event["valid"]
-            presses += event["press"] is not None
         mark_heads(current)
-        require((total, arrivals, presses) == (meta["events"], meta["arrivals"], meta["presses"]),
-                "event totals differ")
-        for record in lines(root / "rejected.jsonl"):
-            require(record["score_id"] in allowed, "foreign rejection")
 
     def events(self):
         return lines(self.root / "events.jsonl")

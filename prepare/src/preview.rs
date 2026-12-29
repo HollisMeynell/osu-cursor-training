@@ -44,6 +44,19 @@ fn render(run_dir: &Path, path: &Path, stem: &str, expected_md5: Option<&str>) -
     let meta: serde_json::Value = serde_json::from_slice(&read(&dir.join("model/model_meta.json"))?)
         .map_err(|e| e.to_string())?;
     if let Some(options) = meta.get("sampling") {
+        if let Some(value) = options.get("mode_strength") {
+            model.mode_strength = value.as_f64().ok_or("invalid mode_strength")? as f32;
+            if !model.mode_strength.is_finite() || model.mode_strength < 0. {
+                return Err("invalid mode_strength".into());
+            }
+        }
+        if let Some(value) = options.get("landing_temperature") {
+            let temp = value.as_f64().ok_or("invalid landing_temperature")? as f32;
+            if !temp.is_finite() || temp < 0. {
+                return Err("invalid landing_temperature".into());
+            }
+            model.landing_temperature = Some(temp);
+        }
         if let Some(value) = options.get("landing_strength") {
             model.landing_strength = value.as_f64().ok_or("invalid landing_strength")? as f32;
             if !model.landing_strength.is_finite() || model.landing_strength < 0. {
@@ -77,13 +90,22 @@ fn render(run_dir: &Path, path: &Path, stem: &str, expected_md5: Option<&str>) -
     fs::write(&trajectory_path, json).map_err(|e| format!("{}: {e}", trajectory_path.display()))?;
     println!("Web: {}", trajectory_path.display());
     let name = run_dir.file_name().unwrap_or_default().to_string_lossy();
+    // Distinguish different trajectories even when run name and weights are unchanged.
+    let mut digest = Md5::new();
+    digest.update(hash.as_bytes());
+    digest.update(name.as_bytes());
+    for event in &timeline.events {
+        if let ReplayEvent::Osu(frame) = event {
+            digest.update(frame.time_delta.to_le_bytes());
+            digest.update(frame.x.to_le_bytes());
+            digest.update(frame.y.to_le_bytes());
+            digest.update(frame.keys.value().to_le_bytes());
+        }
+    }
     let replay = Replay {
         mode: GameMode::Std,
         game_version: 20240101,
-        replay_hash: format!(
-            "{:x}",
-            Md5::digest(format!("{hash}-{name}-{:x}", Md5::digest(&bytes)))
-        ),
+        replay_hash: format!("{:x}", digest.finalize()),
         beatmap_hash: hash,
         username: format!("CursorPreview-{name}"),
         count_300: 0,
@@ -277,10 +299,20 @@ fn generate(g: &Geometry, model: &mut Model) -> Result<(Timeline, Vec<WebSegment
             .filter(|&t| t > segment[0].start && t <= segment.last().unwrap().points[3].time + 0.01)
             .collect();
         let labels = model.predict(segment, g.circle_radius, g.preempt_real_ms, &notes);
+        // The model restarts without the previous segment's cursor. Ease in
+        // from the actual last position, fully releasing before the first hit.
+        let entry = from;
+        let t0 = segment[0].start;
+        let first_hit = notes.first().copied().unwrap_or(segment.last().unwrap().points[3].time);
+        let warm_ms = (first_hit - t0).min(160.);
         for (step, residual) in segment.iter().zip(labels) {
             let start = time;
             let mut knots = vec![(time, from)];
-            for frame in step.restore(residual, g.circle_radius) {
+            for mut frame in step.restore(residual, g.circle_radius) {
+                let u = (frame.time_real_ms - t0) / warm_ms;
+                if u < 1. {
+                    frame.pos = entry.add(frame.pos.sub(entry).scale(u * u * (3. - 2. * u)));
+                }
                 let end = frame.time_real_ms.round() as i32;
                 if end <= time {
                     continue;

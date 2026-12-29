@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from dataset_v2 import DatasetV2
 from freeze_v2 import components, key, rank, sha
 
 
@@ -66,7 +67,11 @@ def main():
             folder = stage / name
             flags = ["--validation"] if name == "dev" else []
             subprocess.run([*command, "--out", str(folder), *flags], check=True)
-            meta = json.loads((folder / "meta.json").read_bytes())
+            print(f"Verifying {name} and caching note mask...", flush=True)
+            dataset = DatasetV2(folder, verify=True)
+            dataset.save_mask()
+            meta = dataset.meta
+            del dataset  # Release the mapped steps file before publishing on Windows.
             if not meta["positions"]:
                 raise ValueError(f"No usable positions in {name}")
 

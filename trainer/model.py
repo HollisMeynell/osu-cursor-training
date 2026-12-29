@@ -4,6 +4,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+if __package__:
+    from .motion import bridge_modes, guide_sliders, retime_jumps, sample_landings
+else:
+    from motion import bridge_modes, guide_sliders, retime_jumps, sample_landings
+
 RAW_DIM = 63
 CTX_START = 29
 SLIDER_START = 41
@@ -14,20 +19,24 @@ ARCHITECTURE = "cursor-bi-v3"
 
 
 def sampling_args(parser):
-    parser.add_argument("--temperature", type=float, help="Continuous OU noise strength (default 0.15)")
-    parser.add_argument("--landing-strength", type=float, help="Per-note offset strength (checkpoint or 1.0)")
+    parser.add_argument("--temperature", type=float, help="Motion temperature and fallback for landing temperature")
+    parser.add_argument("--mode-strength", type=float, help="Mode temperature multiplier (default 0, use argmax)")
+    parser.add_argument("--landing-temperature", type=float, help="Override temperature for note landings only")
+    parser.add_argument("--landing-strength", type=float, help="Landing noise multiplier (0 retains mean correction)")
     parser.add_argument("--noise-ms", type=float, help="OU correlation time in ms (default 80)")
 
 
 def sampling_options(args, checkpoint=None):
-    options = dict(temperature=0.15, noise_ms=80.0, landing_strength=1.0)
+    options = dict(temperature=0.0, mode_strength=0.0, noise_ms=80.0, landing_strength=1.0)
     options.update((checkpoint or {}).get("sampling", {}))
+    if getattr(args, "landing_temperature", None) is not None:
+        options["landing_temperature"] = args.landing_temperature
     for key in options:
         value = getattr(args, key, None)
         if value is not None:
             options[key] = value
     if (not all(map(math.isfinite, options.values())) or options["temperature"] < 0
-            or options["noise_ms"] <= 0 or options["landing_strength"] < 0):
+            or options.get("landing_temperature", 0) < 0 or options["mode_strength"] < 0 or options["noise_ms"] <= 0 or options["landing_strength"] < 0):
         raise ValueError("Expected finite nonnegative strengths and positive noise-ms")
     return options
 
@@ -72,13 +81,23 @@ def smooth_sliders(path, features, drift):
             t = times[start:end + 1]
             p = flat[start:end + 1]
             repeat = bool(repeats[b, i])
+            buzz = False
+            if repeat and slider[b, i, 2] >= 4 and span <= 100 and extent[b, i] <= 1.4:
+                body = p[(t >= t[0] + min(span * .5, 40.) - .001) & (t <= t[0] + duration - span + .001)]
+                if len(body) > 2:
+                    excess = body.diff(dim=0).norm(dim=-1).sum() - (body[-1] - body[0]).norm()
+                    buzz = excess > .5 * features[b, i, 1] * duration / 100
             width = min(span, 100.) if repeat else min(duration * .14, 56.)
+            if buzz:
+                width = 2 * span
             left = torch.searchsorted(t, t - width + .001)
             right = torch.searchsorted(t, t + width + .001)
             if repeat:
                 # A fast following jump needs the early departure, not a forced hold.
                 exit_ms = min(60., width * .75) * (1 - context[b, i, 8] / 4).clamp(0, 1)
-                inside = (t >= t[0] + min(40., width * .5)) & (t <= t[-1] - exit_ms)
+                if buzz:
+                    exit_ms = span
+                inside = (t >= t[0] + min(40., width * .5) - .001) & (t <= t[-1] - exit_ms + .001)
                 interior = torch.where(inside)[0]
                 if not interior.numel():
                     continue
@@ -90,13 +109,20 @@ def smooth_sliders(path, features, drift):
             ids = ids.clamp_max(len(t) - 1)
             u = ((t[ids] - t[:, None]) / width).float()
             weights = valid.float() if repeat else valid * (1 - u.square()).clamp_min(0).square()
+            if buzz:
+                weights = valid * (1 - u.abs()).clamp_min(0)
             center = (p[ids] * weights[..., None]).sum(1) / weights.sum(1, keepdim=True).clamp_min(1)
             edge_ms = torch.minimum(t - t[0], t[-1] - t).float()
             edge = (edge_ms / width).clamp(0, 1)
             follow = (p - center).norm(dim=-1) / features[b, i, 1]
             blend = edge.square() * (3 - 2 * edge) * (1 - (follow / .55).pow(4)).clamp(0, 1)
             blend *= ((1.6 - extent[b, i]) / .5).clamp(0, 1) if repeat else .7
-            p.copy_(torch.lerp(p, center, blend[:, None]))
+            if buzz:
+                blend = edge.square() * (3 - 2 * edge)
+                endpoints = torch.where((torch.arange(len(t), device=t.device) * 2 < len(t))[:, None], p[0], p[-1])
+                p.copy_(torch.lerp(endpoints, center, blend[:, None]))
+            else:
+                p.copy_(torch.lerp(p, center, blend[:, None]))
             if not repeat and drift is not None:
                 # One body offset, not amplified frame noise that can introduce loops.
                 bias = 6 * drift[b].flatten(0, 1)[(start + end) // 2]
@@ -144,8 +170,8 @@ class ResidualTrajectoryModel(nn.Module):
         return means, scale, rho, mode_logits, self.landing(h)
 
     @torch.no_grad()
-    def generate(self, features, seed=None, *, temperature=0.15, noise_ms=80.0,
-                 landing_strength=1.0, note_indices=None):
+    def generate(self, features, seed=None, *, temperature=0.0, mode_strength=0.0, noise_ms=80.0,
+                 landing_strength=1.0, landing_temperature=None, note_indices=None):
         means, scale, _, mode_logits, landing = self(geometry(features))
         b_size, t_len = means.shape[:2]
         rng = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
@@ -154,7 +180,9 @@ class ResidualTrajectoryModel(nn.Module):
         q = features[..., 3:27].reshape(*features.shape[:2], 4, 6)[..., :2]
         radius = features[..., 1:2].unsqueeze(2)
         chosen = torch.empty((b_size, t_len, 4, 2), device=means.device, dtype=means.dtype)
+        routes = []
         for b in range(b_size):
+            modes = []
             bounds = [0]
             if note_indices is not None:
                 step_bounds = sorted({int(i) // 4 + 1 for i in note_indices[b] if 0 <= int(i) // 4 + 1 < t_len})
@@ -162,12 +190,15 @@ class ResidualTrajectoryModel(nn.Module):
             bounds.append(t_len)
             for seg_a, seg_b in zip(bounds[:-1], bounds[1:]):
                 seg_logits = mode_logits[b, seg_a:seg_b].mean(dim=0)
-                if temperature == 0:
+                mode_temp = temperature * mode_strength
+                if mode_temp == 0:
                     k = int(seg_logits.argmax().item())
                 else:
-                    probs = F.softmax(seg_logits, dim=-1)
+                    probs = F.softmax((seg_logits - seg_logits.max()) / mode_temp, dim=-1)
                     k = int(torch.multinomial(probs, 1, generator=rng).item())
+                modes.append(k)
                 chosen[b, seg_a:seg_b] = means[b, seg_a:seg_b, k]
+            routes.append((bounds, modes))
         mean = chosen
         drift = None
         if temperature == 0:
@@ -191,7 +222,7 @@ class ResidualTrajectoryModel(nn.Module):
                 samples.append(z)
             drift = temperature * scale * torch.stack(samples, 1).reshape_as(mean)
             residual = mean + motion_gate * drift
-        if landing_strength and note_indices is not None:
+        if note_indices is not None:
             rng_l = torch.Generator(device=features.device).manual_seed(42 if seed is None else seed)
             offsets = torch.zeros_like(mean).flatten(1, 2)
             for b, indices in enumerate(note_indices):
@@ -200,14 +231,16 @@ class ResidualTrajectoryModel(nn.Module):
                     continue
                 times = (features[b, :, 0].double() / 4).repeat_interleave(4).cumsum(0)
                 knots = F.pad(times[idx], (1, 0))
-                draws = torch.randn((idx.numel(), 2), generator=rng_l, device=mean.device, dtype=mean.dtype)
                 mu, std, corr = landing_params(landing[b, idx // 4])
-                dx, dy = draws.unbind(-1)
-                fresh = torch.stack((dx, corr * dx + (1 - corr.square()).sqrt() * dy), -1)
+                noise = (temperature if landing_temperature is None else landing_temperature) * landing_strength
+                if noise > 0:
+                    draws = torch.randn((idx.numel(), 2), generator=rng_l, device=mean.device, dtype=mean.dtype)
+                    target = sample_landings(mu, std, corr, noise, times[idx], noise_ms, draws)
+                else:
+                    target = mu * (.8 / mu.norm(dim=-1, keepdim=True).clamp_min(.8))
                 reference = q[b].flatten(0, 1)
                 note_q = reference[idx]
                 note_r = features[b, idx // 4, 1].clamp_min(1.0)
-                target = mu + landing_strength * std * fresh
                 # Carry absolute position, but never across a slider or a long gap.
                 slider_count = (features[b, :, 27] > 0).long().cumsum(0)[idx // 4]
                 delta = note_q.diff(dim=0) / note_r[1:, None]
@@ -233,7 +266,27 @@ class ResidualTrajectoryModel(nn.Module):
                     offsets[b, mid].lerp_(chord - residual[b].flatten(0, 1)[mid], carry[n])
             residual = residual + offsets.reshape_as(mean)
         path = q + radius * residual
+        times_ms = (features[..., 0].double() / 4).repeat_interleave(4, dim=1).cumsum(1)
+        for b, (bounds, modes) in enumerate(routes):
+            bridge_modes(path[b].flatten(0, 1), q[b].flatten(0, 1), times_ms[b],
+                         features[b, 0, 1], means[b], bounds, modes)
         smooth_sliders(path, features, drift)
+        for b in range(b_size):
+            guide_sliders(path[b].flatten(0, 1), q[b].flatten(0, 1), times_ms[b], features[b])
+        # Match the Rust time-weighted filter without moving landing anchors.
+        flat = path.flatten(1, 2)
+        dt = features[..., 0].repeat_interleave(4, dim=1)
+        u = dt[:, 1:-1] / (dt[:, 1:-1] + dt[:, 2:]).clamp_min(1e-6)
+        chord = torch.lerp(flat[:, :-2], flat[:, 2:], u.unsqueeze(-1))
+        blend = torch.full_like(dt, .5)
+        if note_indices is not None:
+            for b, indices in enumerate(note_indices):
+                blend[b, torch.as_tensor(indices, device=path.device, dtype=torch.long)] = 0
+        flat[:, 1:-1].lerp_(chord, blend[:, 1:-1, None])
+        for b in range(b_size):
+            indices = note_indices[b] if note_indices is not None else []
+            heads = torch.as_tensor(indices, device=path.device, dtype=torch.long).unique(sorted=True)
+            retime_jumps(flat[b], q[b].flatten(0, 1), times_ms[b], features[b], heads)
         return path
 
 
