@@ -80,7 +80,7 @@ preview run_name beatmap_id *args:
 # Preview a local .osu file without a catalog entry.
 preview-osu run_name osu_path *args:
     uv run --project trainer --locked python trainer/export.py --run-dir "runs/{{run_name}}" --out-dir "runs/{{run_name}}/previews/model" {{args}}
-    cargo run --release --manifest-path prepare/Cargo.toml -- preview-osu "runs/{{run_name}}" {{if os() == "windows" { "'" + replace(osu_path, "'", "''") + "'" } else { quote(osu_path) }}}
+    cargo run --release --manifest-path prepare/Cargo.toml -- preview-osu "runs/{{run_name}}" {{ if os() == "windows" { "'" + replace(osu_path, "'", "''") + "'" } else { quote(osu_path) } }}
 
 # Run full training -> evaluation -> export workflow into runs/<run_name>
 train-all run_name="latest" dataset="data/dataset" *args:
