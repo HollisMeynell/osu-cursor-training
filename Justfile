@@ -53,6 +53,22 @@ evaluate run_dir dataset="data/dataset" *args:
         --dataset "{{dataset}}" \
         {{args}}
 
+# Generate a Web preview trajectory from a trusted checkpoint and a Standard beatmap
+preview checkpoint beatmap *args:
+    uv run --project trainer --locked python trainer/preview.py "{{checkpoint}}" "{{beatmap}}" {{args}}
+
+web_dir := "../osu-beatmap-preview/crates/osu-beatmap-preview-web"
+
+# Build once after checking out the neural preview player
+preview-build:
+    npm --prefix "{{web_dir}}" ci
+    npm --prefix "{{web_dir}}" run build:wasm
+    npm --prefix "{{web_dir}}" run build
+
+# Generate the trajectory and serve the prebuilt player
+preview-web checkpoint beatmap: (preview checkpoint beatmap)
+    npm --prefix "{{web_dir}}" start
+
 # Export FP32 model.bin, feature_stats.json, model_meta.json, and reference_io.json for Rust/WASM
 export run_dir dataset="data/dataset" *args:
     uv run --project trainer --locked python trainer/export.py \

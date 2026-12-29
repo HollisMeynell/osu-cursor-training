@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::alignment::{
-    AlignedObjectKind, AlignedScore, CursorFrameReal, PLAYFIELD_HEIGHT, PLAYFIELD_WIDTH, Vec2,
+    AlignedMap, AlignedObject, AlignedObjectKind, AlignedScore, BreakSpanReal, CursorFrameReal,
+    PLAYFIELD_HEIGHT, PLAYFIELD_WIDTH, Vec2,
 };
 use crate::features::{
     ContextEdge, INPUT_DIM, SAMPLE_POINTS, TARGET_DIM, TargetRejectReason, build_input_features,
@@ -234,7 +235,7 @@ struct Waypoint {
 
 /// Extract contiguous valid movement sequences and retention statistics from one aligned score.
 pub fn extract_segments(aligned: &AlignedScore, config: &FilterConfig) -> ExtractedScoreSegments {
-    let waypoints = build_waypoints(aligned, config);
+    let waypoints = build_waypoints(&aligned.objects, &aligned.breaks, config);
     let cursor = CursorTrack::new(&aligned.frames);
     let mut stats = SegmentStats::default();
     let mut sequences = Vec::new();
@@ -261,10 +262,7 @@ pub fn extract_segments(aligned: &AlignedScore, config: &FilterConfig) -> Extrac
         let wp_a = waypoints[k];
         let wp_b = waypoints[k + 1];
 
-        // Internal slider span: not a normal inter-object move; cuts GRU sequence.
-        let is_slider_internal =
-            wp_a.is_slider_head && wp_b.is_slider_tail && wp_a.object_index == wp_b.object_index;
-        if is_slider_internal || wp_b.reset_before {
+        if cuts_sequence(wp_a, wp_b) {
             flush_seq(&mut current_samples, &mut current_first_obj, &mut sequences);
             continue;
         }
@@ -364,12 +362,59 @@ pub fn extract_segments(aligned: &AlignedScore, config: &FilterConfig) -> Extrac
     ExtractedScoreSegments { sequences, stats }
 }
 
-fn build_waypoints(aligned: &AlignedScore, config: &FilterConfig) -> Vec<Waypoint> {
-    let mut waypoints = Vec::with_capacity(aligned.objects.len() * 2);
+#[derive(Serialize)]
+pub struct InferenceSegment {
+    start_ms: f64,
+    end_ms: f64,
+    start: [f64; 2],
+    end: [f64; 2],
+    features: [f32; INPUT_DIM],
+    reset: bool,
+}
+
+pub fn inference_segments(map: &AlignedMap, config: &FilterConfig) -> Vec<InferenceSegment> {
+    let waypoints = build_waypoints(&map.objects, &map.breaks, config);
+    let mut segments = Vec::new();
+    let mut last_end = f64::NEG_INFINITY;
+    let mut next_index = None;
+    for (k, pair) in waypoints.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
+        if cuts_sequence(a, b) || a.time_real_ms < last_end || check_geometry(a, b, config).is_err() {
+            continue;
+        }
+        let Some(features) = build_input_features(
+            &build_context_window(&waypoints, k),
+            map.circle_radius,
+            map.preempt_real_ms,
+            a.is_slider_tail,
+            b.is_slider_head,
+        ) else {
+            continue;
+        };
+        segments.push(InferenceSegment {
+            start_ms: a.time_real_ms,
+            end_ms: b.time_real_ms,
+            start: [a.pos.x, a.pos.y],
+            end: [b.pos.x, b.pos.y],
+            features,
+            reset: next_index != Some(k),
+        });
+        next_index = Some(k + 1);
+        last_end = b.time_real_ms;
+    }
+    segments
+}
+
+fn cuts_sequence(a: Waypoint, b: Waypoint) -> bool {
+    b.reset_before || (a.is_slider_head && b.is_slider_tail && a.object_index == b.object_index)
+}
+
+fn build_waypoints(objects: &[AlignedObject], breaks: &[BreakSpanReal], config: &FilterConfig) -> Vec<Waypoint> {
+    let mut waypoints = Vec::with_capacity(objects.len() * 2);
     let mut last_end: Option<f64> = None;
     let mut pending_reset = true;
 
-    for obj in &aligned.objects {
+    for obj in objects {
         if obj.kind == AlignedObjectKind::Spinner {
             pending_reset = true;
             last_end = Some(last_end.map_or(obj.end_time_real_ms, |p| p.max(obj.end_time_real_ms)));
@@ -381,7 +426,7 @@ fn build_waypoints(aligned: &AlignedScore, config: &FilterConfig) -> Vec<Waypoin
             if obj.start_time_real_ms - prev_end >= config.max_dt_ms {
                 reset_before = true;
             }
-            if aligned.breaks.iter().any(|brk| {
+            if breaks.iter().any(|brk| {
                 brk.end_real_ms <= obj.start_time_real_ms && brk.end_real_ms > prev_end
                     || (brk.start_real_ms <= obj.start_time_real_ms && brk.end_real_ms >= prev_end)
             }) {
@@ -474,22 +519,9 @@ fn build_context_window(waypoints: &[Waypoint], k: usize) -> [ContextEdge; 5] {
     ctx
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_candidate(
-    aligned: &AlignedScore,
-    cursor: &CursorTrack<'_>,
-    wp_a: Waypoint,
-    wp_b: Waypoint,
-    context: &[ContextEdge; 5],
-    start_is_slider: bool,
-    end_is_slider: bool,
-    config: &FilterConfig,
-) -> Result<SegmentSample, &'static str> {
-    let t_a = wp_a.time_real_ms;
-    let t_b = wp_b.time_real_ms;
-    let dt_ab = t_b - t_a;
-
-    if start_is_slider {
+fn check_geometry(wp_a: Waypoint, wp_b: Waypoint, config: &FilterConfig) -> Result<(), &'static str> {
+    let dt_ab = wp_b.time_real_ms - wp_a.time_real_ms;
+    if wp_a.is_slider_tail {
         if !config.include_slider_exits {
             return Err("slider_exit_disabled");
         }
@@ -512,6 +544,25 @@ fn evaluate_candidate(
     if !map_dist.is_finite() || map_dist < config.min_map_distance_px {
         return Err("map_distance_too_small");
     }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_candidate(
+    aligned: &AlignedScore,
+    cursor: &CursorTrack<'_>,
+    wp_a: Waypoint,
+    wp_b: Waypoint,
+    context: &[ContextEdge; 5],
+    start_is_slider: bool,
+    end_is_slider: bool,
+    config: &FilterConfig,
+) -> Result<SegmentSample, &'static str> {
+    check_geometry(wp_a, wp_b, config)?;
+    let t_a = wp_a.time_real_ms;
+    let t_b = wp_b.time_real_ms;
+    let dt_ab = t_b - t_a;
 
     // Cut segments overlapping recorded lazer pauses.
     if aligned

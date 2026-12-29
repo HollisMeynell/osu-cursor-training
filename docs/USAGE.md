@@ -6,6 +6,24 @@
 
 ---
 
+## Web preview
+
+已训练好模型时, 只需要自己训练的可信 `best.pt` 和一张 Standard NoMod `.osu`, 不需要回放或数据集. 将 `osu-beatmap-preview` 的 `feature/neural-preview` 分支放在本仓库同级目录, 并按[播放器构建说明](https://github.com/HollisMeynell/osu-beatmap-preview/blob/feature/neural-preview/crates/osu-beatmap-preview-web/README.md)准备环境.
+
+```sh
+just preview-build  # 首次使用或播放器代码更新后执行
+just preview-web runs/latest/best.pt "path/to/map.osu"
+```
+
+打开 http://127.0.0.1:8787 加载同一张谱面, 在播放设置的 `画面 > 其他 > 导入轨迹 JSON` 选择终端打印的文件, 默认在 checkpoint 旁边, 文件名为 `map.trajectory.json`. 播放器不校验谱面身份. 在同一时间点切换 `human` 和 `neural` 对比, 模型只替换符合条件的物件间移动, 其余区间和按键沿用 Human.
+
+播放器运行期间, 可另开终端重新生成并导入轨迹, 不需要重启服务:
+
+```sh
+just preview runs/latest/best.pt "path/to/map.osu" --seed 123 --out runs/sample.json
+just preview runs/latest/best.pt "path/to/map.osu" --sample-mode argmax --out runs/argmax.json
+```
+
 ## 1. 环境准备
 
 在仓库根目录执行前，确认本机已安装以下工具：

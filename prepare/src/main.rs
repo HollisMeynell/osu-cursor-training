@@ -34,6 +34,14 @@ enum Command {
     Inspect(InspectArgs),
     /// Run the full B1-B4 pipeline and write samples.bin, weights.bin, sequences.jsonl, rejected_scores.jsonl, and meta.json.
     Build(BuildArgs),
+    /// Export raw NoMod inference features for a local Standard beatmap.
+    Features {
+        #[arg(long)]
+        osu_file: PathBuf,
+        /// Write JSON here instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -97,6 +105,7 @@ fn main() -> ExitCode {
     let res = match cli.command {
         Command::Inspect(args) => run_inspect(args),
         Command::Build(args) => run_build(args),
+        Command::Features { osu_file, out } => run_features(osu_file, out),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -105,6 +114,33 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_features(osu_file: PathBuf, out: Option<PathBuf>) -> Result<(), String> {
+    let bytes = std::fs::read(&osu_file).map_err(|e| format!("{}: {e}", osu_file.display()))?;
+    let mut beatmap = rosu_map::Beatmap::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    if beatmap.mode != rosu_map::section::general::GameMode::Osu || beatmap.hit_objects.is_empty() {
+        return Err("expected a non-empty osu!standard beatmap".into());
+    }
+    let mods = alignment::ModConfig {
+        canonical_label: "NM".into(),
+        hard_rock: false,
+        hidden: false,
+        clock_rate: 1.0,
+        is_custom_rate: false,
+    };
+    let map = alignment::align_map(&mut beatmap, &mods)
+        .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+    #[derive(serde::Serialize)]
+    struct Output {
+        segments: Vec<segments::InferenceSegment>,
+    }
+    let output = Output { segments: segments::inference_segments(&map, &FilterConfig::default()) };
+    let json = serde_json::to_vec(&output).map_err(|e| e.to_string())?;
+    match out {
+        Some(path) => std::fs::write(path, json),
+        None => std::io::Write::write_all(&mut std::io::stdout().lock(), &json),
+    }.map_err(|e| e.to_string())
 }
 
 fn run_inspect(args: InspectArgs) -> Result<(), String> {
